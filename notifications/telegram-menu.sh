@@ -49,6 +49,7 @@ tg_home() {
         [["📅 到期管理","list 0 expiry"],["🔄 重置流量","list 0 reset"]],
         [["🔔 通知设置","notify"],["🔃 刷新状态","home"]],
         [["🌐 节点管理","nodes 0"],["➕ 添加节点","nodeadd"]],
+        [["🖥 设备管理","fleet list"],["🔀 Realm 管理","fleet realm local"]],
         [["👥 用户管理","users 0"],["📖 命令帮助","help"]]
     ]'
 }
@@ -168,6 +169,22 @@ tg_notifications() {
     tg_panel "$text" "$rows"
 }
 
+# 目标绑定和确认摘要只保存在本机面板。来自聊天的参数只能进入查询或预览。
+tg_device_driver() {
+    python3 -I -B "${SCRIPT_PATH%/*}/notifications/device.py" panel "$tg_actor" "$tg_since" "$@"
+}
+
+tg_device_panel() {
+    local data text rows pending target
+    [[ $tg_actor == "$tg_admin" ]] || return 1
+    data=$(tg_device_driver "$@") || { tg_reply '设备模块异常，请检查安装。'; return; }
+    text=$(jq -er '.text' <<< "$data") || return 1
+    rows=$(jq -ce '.rows' <<< "$data") || return 1
+    pending=$(jq -r '.pending' <<< "$data") || return 1
+    target=$(jq -r '.target' <<< "$data") || return 1
+    tg_panel "$text" "$rows" "$pending" "$target"
+}
+
 # 文字命令、快捷值和自由输入都经过原有的端口校验、加锁和执行路径。
 tg_run_input() {
     local text=$1 cmd target rest reply port
@@ -175,6 +192,12 @@ tg_run_input() {
     case $cmd in
         /start|/menu|/cancel) tg_home; return ;;
         /help) tg_panel "$(tg_help)" '[[["🏠 主页","home"]]]'; return ;;
+        /devices) tg_device_panel list; return ;;
+        /device|/realm)
+            if [[ -n $rest ]]; then tg_reply '用法：/devices、/device hk、/realm 或 /realm hk'; return; fi
+            if [[ $cmd == /device ]]; then tg_device_panel info "${target:-local}"
+            else tg_device_panel realm "${target:-local}"; fi
+            return ;;
         /users) tg_users_page 0; return ;;
         /grant|/revoke|/grantmove|/revokemove) tg_access_change "${cmd#/}" "$target" "$rest"; return ;;
         /nodes) tg_nodes 0; return ;;
@@ -205,6 +228,10 @@ tg_route() {
     read -r action arg port value <<< "$1"
     case $action in
         home) tg_home ;;
+        fleet)
+            local fields
+            read -ra fields <<< "$1"
+            tg_device_panel "${fields[@]:1}" ;;
         help) tg_run_input /help ;;
         list|status) tg_ports_page "$action" "$arg" "$port" ;;
         port) tg_run_input "/port $arg" ;;
@@ -288,6 +315,7 @@ tg_dispatch() {
             }
             IFS=$'\t' read -r op target <<< "$op"
             case $op in
+                askrule|asknode) ;;
                 add|port|grant|revoke|grantmove|revokemove) text="/$op $text" ;;
                 quota|rate|expiry|remark|node|addnode) text="/$op $target $text" ;;
                 *) return 0 ;;
@@ -300,5 +328,14 @@ tg_dispatch() {
         .notifications.telegram.control.panel as $p |
         select($rev=="" or ($p.rev==$rev and $p.expires>=now and $p.snapshot==.ports[$p.target])) |
         del(.notifications.telegram.control.panel)' || return 1
-    if [[ -n $tg_mid ]]; then tg_route "$action"; else tg_run_input "$text"; fi
+    if [[ -n $tg_mid ]]; then
+        tg_route "$action"
+    elif [[ ${op:-} == askrule || ${op:-} == asknode ]]; then
+        local values operation=create
+        [[ $op != asknode ]] || operation=add
+        read -ra values <<< "$text"
+        tg_device_panel preview "$target" "$operation" "${values[@]}"
+    else
+        tg_run_input "$text"
+    fi
 }

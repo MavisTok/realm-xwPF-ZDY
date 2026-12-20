@@ -18,7 +18,7 @@ cleanup() {
 
 install_dependencies() {
     local missing=() tool package
-    for tool in curl tar gzip sha256sum flock python3 jq nft tc ss ip bc awk unzip cron crontab wget openssl pgrep; do
+    for tool in curl tar gzip sha256sum flock python3 jq nft tc ss ip bc awk unzip cron crontab wget openssl pgrep ssh; do
         command -v "$tool" >/dev/null && continue
         case "$tool" in
             tc|ss|ip) package=iproute2 ;;
@@ -27,6 +27,7 @@ install_dependencies() {
             nft) package=nftables ;;
             flock) package=util-linux ;;
             pgrep) package=procps ;;
+            ssh) package=openssh-client ;;
             sha256sum) package=coreutils ;;
             *) package=$tool ;;
         esac
@@ -78,7 +79,7 @@ deploy() {
     fi
     stage=$(mktemp -d "$base/releases/dog.XXXXXXXX")
     mkdir "$stage/notifications"
-    for file in install.sh port-traffic-dog.sh notifications/{install-singbox,telegram,telegram-control,telegram-menu,telegram-node,telegram-users,webhook}.sh notifications/{maintenance,singbox_node}.py; do
+    for file in install.sh port-traffic-dog.sh notifications/{install-singbox,telegram,telegram-control,telegram-menu,telegram-node,telegram-users,webhook}.sh notifications/{maintenance,singbox_node,device,realm_control}.py; do
         [[ -s $src/$file && ! -L $src/$file ]] || die "缺少模块 $file"
         install -m 700 "$src/$file" "$stage/$file"
         case $file in
@@ -90,6 +91,7 @@ deploy() {
     "$stage/port-traffic-dog.sh" --version
     backup=$(mktemp -d "$base/backups/$(date +%Y%m%d-%H%M%S).XXXXXX")
     if [[ -f $config/config.json ]]; then cp -p "$config/config.json" "$backup/"; fi
+    if [[ -f $config/devices.json ]]; then cp -p "$config/devices.json" "$backup/"; fi
     if [[ -e $entry || -L $entry ]]; then cp -a "$entry" "$backup/dog"; fi
     if ! LC_ALL=C crontab -l > "$backup/crontab" 2>"$backup/cron.err"; then
         grep -q '^no crontab for ' "$backup/cron.err" || die '读取 root crontab 失败'

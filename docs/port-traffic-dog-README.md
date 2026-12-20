@@ -5,7 +5,7 @@
 <h1 align="center">端口流量狗 · Port Traffic Dog</h1>
 
 <p align="center">
-  <a href="#upgrade">安装与升级</a> · <a href="#telegram-control">启用 Telegram</a> · <a href="#access">用户授权</a> · <a href="#nodes">管理节点</a> · <a href="#commands">命令速查</a>
+  <a href="#upgrade">安装与升级</a> · <a href="#telegram-control">启用 Telegram</a> · <a href="#devices">多设备</a> · <a href="#realm-control">Realm</a> · <a href="#access">用户授权</a> · <a href="#nodes">管理节点</a> · <a href="#commands">命令速查</a>
 </p>
 
 端口流量狗使用 nftables 和 tc 统计流量、管理配额和限制带宽。增强版支持在终端和 Telegram 私聊中管理 233boy/sing-box 直连节点。
@@ -81,7 +81,7 @@
 curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash
 ```
 
-安装后执行 `dog`。主菜单 **8** 管理节点，**7 → 3** 配置 Telegram 私聊管理。原有管理员升级后具有节点增删和服务重启权限，请预先核对授权。
+安装后执行 `dog`。主菜单 **8** 管理节点，**7 → 3** 配置 Telegram 私聊管理。原有管理员升级后可操作已登记设备、增删节点和管理 Realm，请预先核对授权。
 
 - 程序从 [MavisTok/realm-xwPF-ZDY](https://github.com/MavisTok/realm-xwPF-ZDY) 的 `main` 分支整体下载。安装器会补齐依赖、启用 cron、创建整机监控项和 nftables 监控表。
 - 自动检测同机的 [233boy 管理脚本](https://github.com/233boy/sing-box/tree/6082f1bf70ed4550a5fbd5c9fe147ba5228189d5) 和 [sing-box 内核](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10)。新装时下载固定版本并校验 SHA-256，注册并启动 systemd 服务，默认没有入站监听。支持 amd64、arm64。
@@ -183,6 +183,59 @@ bash install.sh --local
 - **通知设置**：可开关定时推送、修改间隔；推送目标仍为服务器配置的 Chat ID，可能是群组。关闭推送不会关闭私聊管理。
 - **面板有效期**：仅最近一次展示的面板可用，5 分钟内有效。输入时可直接发送消息，或回复当前提示。发送 `/cancel` 放弃输入并返回主页。旧按钮、重复确认或已变更目标的确认会失效，请用 `/menu` 重新打开。
 
+<a id="devices"></a>
+#### 一个机器人接入多台服务器
+
+选一台服务器作为主控。各机使用同一版流量狗，通常执行 `dog update` 即可。**只有主控轮询这个 Bot Token**。被管机需要可达的 OpenSSH 服务和允许密钥登录的 root 账户。流量狗会安装 SSH 客户端，不会修改 SSH 服务、防火墙或云安全组。
+
+1. 在主控机的 root 终端创建专用密钥。下面以设备 `hk` 为例。已有同名文件时请先换文件名，避免覆盖。无人值守连接需要可供 cron 使用的密钥，妥善保护私钥。
+
+   ```bash
+   ssh-keygen -t ed25519 -f /root/.ssh/dog_hk -N ''
+   cat /root/.ssh/dog_hk.pub
+   ```
+
+2. 在被管机将下行追加到 `/root/.ssh/authorized_keys`，用上一步输出的**完整公钥**替换 `ssh-ed25519 AAAA... dog-hk`。保留其他登录授权，目录权限设为 700，文件权限设为 600。此密钥可执行设备管理操作，请仅授权可信主控。
+
+   ```text
+   restrict,command="/usr/local/bin/dog --device-agent" ssh-ed25519 AAAA... dog-hk
+   ```
+
+3. 在主控机的 `/root/.ssh/config` 增加以下配置，替换示例地址和端口。使用独立别名，避免与已有 Host 重叠。
+
+   ```sshconfig
+   Host hk-server
+       HostName 192.0.2.10
+       Port 22
+       User root
+       IdentityFile /root/.ssh/dog_hk
+       IdentitiesOnly yes
+   ```
+
+4. 在被管机控制台用 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` 查看主机指纹。在主控机执行下面第一条命令，核对指纹一致后再接受。看到 JSON 设备信息后登记。主机密钥未知或发生变化时，流量狗将拒绝连接。
+
+   ```bash
+   echo '["info",[],"preview",""]' | ssh -T -o HostKeyAlgorithms=ssh-ed25519 hk-server /usr/local/bin/dog --device-agent
+   dog device add hk hk-server
+   dog device check hk
+   dog device list
+   ```
+
+设备名可用 1–24 位英文字母、数字、下划线和连字符，以字母或数字开头。`local` 保留给主控机。也可以使用 `dog device add hk 192.0.2.10 2222` 显式指定端口。登记表保存在主控机 `/etc/port-traffic-dog/devices.json`，仅 root 可读写。不要把密码、私钥或 Bot Token 发给机器人。
+
+管理员使用 `/devices` 点选设备，或直接发送 `/device hk`。设备详情显示主机名、本期整机收发量、端口监控数量和 Realm 状态。进入「端口流量」查看计费流量，进入「节点管理」可添加、暂停、恢复或删除 233boy 直连节点。新增时输入如 `reality 10001`。节点凭据仍在目标机查看。修改配额、限速、自助换端口等原有文字命令始终针对主控机。只读用户和自助换端口用户均无设备及 Realm 权限。
+
+移除设备可在 `/devices` 中点「移除」并确认，或在主控执行 `dog device remove hk`。移除只删除登记，远端服务继续运行。若要撤销 SSH 权限，请同时删除远端的对应公钥行。重装机器、更换主机密钥时先核验身份，再重新登记。重新登记后旧面板失效。连接超时后请先刷新确认结果，避免重复操作。
+
+<a id="realm-control"></a>
+#### 在 Telegram 管理 Realm
+
+在需要中转的设备上[安装本仓库的 xwPF](../README.md#realm)，使用标准 systemd 服务 `realm.service`。主控机可直接发送 `/realm`，远端使用 `/realm hk`。面板显示当前服务状态、开机设置、规则和端点数，提供启动、停止、重启按钮。启停不会修改开机设置。
+
+- 选择「添加中转」，发送 `8443 example.org 443 tcp`，核对设备和目标后确认。本例在所有 IPv4 地址的 8443 端口接收 TCP，转发至 `example.org:443`。目标可填 IPv4 或域名，协议支持 `tcp`、`udp`、`both`，省略时使用 `both`。请自行限制来源和检查端口放行情况。
+- 对普通单目标中转，可按编号暂停、启用或删除。规则与 `/etc/realm/rules/rule-*.conf` 和 `/etc/realm/config.json` 同步。运行中的服务变更有效端点时会重启，现有连接可能中断。移除最后一个有效端点时会停止服务。服务停止时只保存配置，启用规则后按需点击「启动 Realm」。
+- TLS、WebSocket、负载均衡、故障转移、服务端、多目标及自定义规则请继续用 `pf` 管理。非标准配置或未托管端点只提供服务操作。规则变更前请备份 `/etc/realm/`，操作时避免同时在其他终端修改。服务重启或监听检查失败时程序会尝试恢复，异常时请核对 `systemctl status realm` 和配置文件。
+
 <a id="access"></a>
 ### 6. 为其他用户分配只读端口
 
@@ -244,6 +297,8 @@ bash install.sh --local
 
 | 私聊命令示例 | 作用 |
 | --- | --- |
+| `/devices`、`/device hk` | 设备列表或指定设备详情 |
+| `/realm`、`/realm hk` | 本机或指定设备的 Realm 服务和中转规则 |
 | `/users` | 查看并管理用户 |
 | `/nodes` | 节点列表、监听状态与管理按钮 |
 | `/addnode reality 10001` | 新建节点并关联监控 |

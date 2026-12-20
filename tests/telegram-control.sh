@@ -268,6 +268,54 @@ grep -q 'add 24443 reality 0' "$sandbox/moves"
 message '/addnode ss 44444'
 click '确认添加'
 grep -q 'add 44444 ss 0' "$sandbox/moves"
+# 真实设备面板路由，仅用临时目录代替 /etc，拦截 SSH 和 systemd。
+tg_device_driver() {
+    python3 -B - "$sandbox" "$tg_actor" "$tg_since" "$@" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, 'notifications')
+import device
+device.DOG = Path(sys.argv[1])
+def fake(device_info, op, args=None, expected='preview'):
+    assert device_info['host'] == 'example.org'
+    if op == 'realm':
+        return {'state':'inactive', 'boot':'enabled', 'rules':[], 'endpoints':0}
+    assert op == 'create' and args == ['8088', 'example.org', '80', 'tcp']
+    if expected == 'preview':
+        return dict(summary='测试中转', revision='a'*64)
+    assert expected == 'a'*64
+    with (device.DOG / 'writes').open('a') as f:
+        f.write(op + '\n')
+    return dict(done='已生效')
+device.call = fake
+device.main('panel', *sys.argv[2:])
+PY
+}
+echo '{"hk":{"host":"example.org","binding":"abc"}}' > "$sandbox/devices.json"
+message '/devices'
+assert_config '.notifications.telegram.control.panel.actions | index("fleet realm hk@abc") != null'
+message '/realm hk'
+click '添加中转'
+message '8088 example.org 80 tcp'
+old=$(button 确认执行)
+message /devices
+click_data "$old"
+[[ ! -e $sandbox/writes ]]
+message '/realm hk'
+click '添加中转'
+message '8088 example.org 80 tcp'
+current=$(button 确认执行)
+click_data "$current" 987654 42 987654
+[[ ! -e $sandbox/writes ]]
+click_data "$current"
+click_data "$current"
+[[ $(grep -c create "$sandbox/writes") == 1 ]]
+message '/devices' 987654
+message '/realm hk' 987654
+message '/devices'
+click 移除
+click 确认移除
+jq -e '. == {}' "$sandbox/devices.json" >/dev/null
 message '/users'
 admin_data=$(button '987654 ·')
 grep -q 'editMessageText' "$sandbox/replies"

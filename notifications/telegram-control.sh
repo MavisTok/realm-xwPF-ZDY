@@ -42,7 +42,7 @@ tg_configure_control() {
     echo '请使用独立机器人，不能与其他 getUpdates 或 Webhook 共用；开启时会跳过积压消息。'
     read -r -p '管理员个人 Telegram 数字 ID（非群号）: ' admin
     [[ $admin =~ ^[1-9][0-9]{0,15}$ ]] || { echo '无效的个人 ID。'; return 1; }
-    read -r -p "确认授权 $admin 管理端口监控、限额及 sing-box 节点（含删除、重启）？[y/N] " choice
+    read -r -p "确认授权 $admin 管理本机和已登记设备、Realm 及 sing-box 节点（含删除、重启）？[y/N] " choice
     [[ $choice == [Yy] ]] || return 0
     # 和正在运行的轮询互斥；先撤销旧授权，等待长轮询退出。
     disable_telegram_control || return 1
@@ -68,6 +68,10 @@ tg_help() {
 端口流量狗 · 私聊管理
 /menu — 打开管理面板（/cancel 取消输入）
 /users — 用户管理（让对方私聊 /id 获取数字 ID）
+/devices — 多设备管理（仅管理员）
+/device hk — 打开已登记的设备
+/realm 或 /realm hk — 管理本机或指定设备的 Realm
+其余文字命令均操作本机。
 /nodes — 节点管理（仅管理员）
 /addnode reality 10001 — 新建节点并关联监控
 /pause 10001、/resume 10001 — 暂停或恢复节点

@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 
-readonly SCRIPT_VERSION="1.5.0"
+readonly SCRIPT_VERSION="1.6.0"
 readonly SCRIPT_NAME="端口流量狗"
 readonly SCRIPT_PATH="$(realpath "$0")"
 readonly TELEGRAM_CONTROL="$(dirname "$SCRIPT_PATH")/notifications/telegram-control.sh"
@@ -3792,6 +3792,7 @@ main() {
                 install_update_script "$@"
                 exit 0 ;;
             --install-233boy) exec bash "${SCRIPT_PATH%/*}/notifications/install-singbox.sh" ;;
+            device|--device-agent) exec python3 -I -B "${SCRIPT_PATH%/*}/notifications/device.py" "$@" ;;
             --initialize) initialize_installation; exit 0 ;;
             --collect-vps-traffic)
                 collect_vps_traffic
@@ -3882,7 +3883,7 @@ main() {
     if [ $# -gt 0 ]; then
         case $1 in
             --check-deps)
-                for tool in nft tc ss ip jq awk cron crontab curl wget bc unzip python3 flock; do
+                for tool in nft tc ss ip jq awk cron crontab curl wget bc unzip python3 flock ssh; do
                     command -v "$tool" >/dev/null || { echo "缺少 $tool，请运行 dog update"; exit 1; }
                 done
                 python3 -I -c 'from zoneinfo import ZoneInfo; ZoneInfo("Asia/Shanghai")'
@@ -3907,6 +3908,7 @@ main() {
                 echo "  --install-233boy          检测并补装节点管理脚本"
                 echo "  --send-status             发送所有启用的状态通知"
                 echo "  --send-telegram-status    发送Telegram状态通知"
+                echo "  device list|add|check|remove   管理 Telegram 远程设备（SSH）"
                 echo "  --telegram-poll           轮询管理员私聊命令（cron 用）"
                 echo "  --send-webhook-status     发送Webhook状态通知"
                 echo "  --reset-port PORT         重置指定监控项流量（支持端口/端口段/端口组）"

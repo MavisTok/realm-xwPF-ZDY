@@ -5,7 +5,7 @@
 <h1 align="center">端口流量狗 · Realm xwPF</h1>
 
 <p align="center">
-  在服务器终端或 Telegram 私聊里管理 sing-box 节点、流量配额和带宽。<br>
+  在服务器终端或 Telegram 私聊里管理多台服务器的 sing-box 节点、端口流量和 Realm 转发。<br>
   <a href="https://github.com/MavisTok/realm-xwPF-ZDY/raw/refs/heads/main/port-traffic-dog-tg.tar.gz"><strong>下载完整程序包</strong></a> ·
   <a href="docs/port-traffic-dog-README.md">使用手册</a> ·
   <a href="CHANGELOG.md">更新日志</a> ·
@@ -33,6 +33,27 @@ curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/instal
 只需要流量监控时，在上面的一键命令末尾把 `| bash` 换成 `| bash -s -- --dog-only`。后续使用 `dog update --dog-only`。首次进入本机节点管理时会再次检查并补装 233boy。
 
 升级前请备份配置并核对 Telegram 管理员。更新会保留已有端口、流量、授权、配额和暂停状态。详见[安装与升级说明](docs/port-traffic-dog-README.md#upgrade)。
+
+## 一个 Telegram 机器人管理多台服务器
+
+所有机器先安装流量狗，已安装的执行 `dog update`。只在主控机运行 `dog` → **7 → 3**，为这个机器人开启管理员私聊。主控通过 SSH 访问其他机器，无需在被管机配置 Bot Token。
+
+在主控机配置好 root SSH 密钥并核验目标主机指纹后，登记设备。示例中的 `hk` 是设备名，`hk-server` 是 SSH 别名，也可以填写域名或 IP。
+
+```bash
+dog device add hk hk-server
+dog device check hk
+```
+
+| 管理员私聊 | 可用操作 |
+| --- | --- |
+| `/devices` | 选择设备、查看接入说明或移除登记 |
+| `/device hk` | 查看整机和端口流量，添加、暂停、恢复、删除节点 |
+| `/realm`、`/realm hk` | 管理本机或指定设备的 Realm，启停或重启服务，添加、暂停、启用和删除普通中转规则 |
+
+Realm 需在目标机[单独安装](#realm)。设备面板的操作只作用于标题中的设备。原有 `/nodes`、`/port` 等文字命令仍操作主控机。升级前请确认现有管理员可以受托管理这些服务。
+
+[SSH 密钥与接入步骤](docs/port-traffic-dog-README.md#devices) · [Realm 规则示例与限制](docs/port-traffic-dog-README.md#realm-control)
 
 ## 管理节点
 
