@@ -8,7 +8,8 @@ tg_panel() {
     local method=sendMessage args=()
     keyboard=$(jq -ce --arg rev "$tg_rev" '
         [ .[][][1] ] as $actions | {inline_keyboard: map(map(.[1] as $action |
-            {text:.[0], callback_data:("dog:" + $rev + ":" + ($actions | index($action) | tostring))}
+            if .[2] then {text:.[0], copy_text:{text:.[2]}}
+            else {text:.[0], callback_data:("dog:" + $rev + ":" + ($actions | index($action) | tostring))} end
         ))}' <<< "$rows") || return 1
     if [[ -n $tg_mid ]]; then
         method=editMessageText
@@ -193,6 +194,14 @@ tg_run_input() {
         /start|/menu|/cancel) tg_home; return ;;
         /help) tg_panel "$(tg_help)" '[[["🏠 主页","home"]]]'; return ;;
         /devices) tg_device_panel list; return ;;
+        /adddevice)
+            if [[ -z $target ]]; then tg_device_panel guide
+            else
+                local fields
+                read -ra fields <<< "$text"
+                tg_device_panel begin "${fields[@]:1}"
+            fi
+            return ;;
         /device|/realm)
             if [[ -n $rest ]]; then tg_reply '用法：/devices、/device hk、/realm 或 /realm hk'; return; fi
             if [[ $cmd == /device ]]; then tg_device_panel info "${target:-local}"
@@ -315,7 +324,7 @@ tg_dispatch() {
             }
             IFS=$'\t' read -r op target <<< "$op"
             case $op in
-                askrule|asknode) ;;
+                askrule|asknode|askdevice|receipt) ;;
                 add|port|grant|revoke|grantmove|revokemove) text="/$op $text" ;;
                 quota|rate|expiry|remark|node|addnode) text="/$op $target $text" ;;
                 *) return 0 ;;
@@ -330,6 +339,12 @@ tg_dispatch() {
         del(.notifications.telegram.control.panel)' || return 1
     if [[ -n $tg_mid ]]; then
         tg_route "$action"
+    elif [[ ${op:-} == askdevice ]]; then
+        local fields
+        read -ra fields <<< "$text"
+        tg_device_panel begin "${fields[@]}"
+    elif [[ ${op:-} == receipt ]]; then
+        tg_device_panel pair "$target" "$text"
     elif [[ ${op:-} == askrule || ${op:-} == asknode ]]; then
         local values operation=create
         [[ $op != asknode ]] || operation=add

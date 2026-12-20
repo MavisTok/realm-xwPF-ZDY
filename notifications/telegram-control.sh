@@ -69,6 +69,7 @@ tg_help() {
 /menu — 打开管理面板（/cancel 取消输入）
 /users — 用户管理（让对方私聊 /id 获取数字 ID）
 /devices — 多设备管理（仅管理员）
+/adddevice hk 192.0.2.10 22 — 生成接入命令或用已有 SSH 授权添加
 /device hk — 打开已登记的设备
 /realm 或 /realm hk — 管理本机或指定设备的 Realm
 其余文字命令均操作本机。
@@ -290,6 +291,9 @@ tg_poll() (
     exec 18>"$CONFIG_DIR/.telegram.lock"
     flock -n 18 || exit 0
     tg_credentials || exit 1
+    if [[ -d $CONFIG_DIR/devices.d ]]; then
+        python3 -I -B "${SCRIPT_PATH%/*}/notifications/device.py" cleanup || log_notification '临时接入密钥清理失败'
+    fi
     # Telegram 闲置一周后可能重新随机分配 update_id。旧消息最多保留一天，
     # 提前释放过期游标，避免新 ID 小于旧游标而收不到命令。
     if jq -e '.notifications.telegram.control | .enabled == true and .offset > 0 and ((.last_update // .since) < now - 172800)' "$CONFIG_FILE" >/dev/null; then

@@ -15,12 +15,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import singbox_node as node
 from singbox_node import Refused, require
 import realm_control as realm
+import pairing
 
 DOG = node.DOG
 NAME = r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,23}'
 HOST = r'[a-zA-Z0-9][a-zA-Z0-9._:-]{0,252}'
 DIGEST = r'[0-9a-f]{64}'
-USAGE = 'dog device list | add <名称> <SSH 主机或别名> [端口] | check <名称> | remove <名称>'
+USAGE = 'dog device list | add <名称> <SSH 主机或别名> [端口] | check <名称> | remove <名称> | unjoin <授权编号>'
 ERROR = '请求失败，请检查目标机服务、配置及版本。若刚才确认了操作，请先刷新核对结果。'
 
 
@@ -55,12 +56,17 @@ def usage(config):
     return rows
 
 
-def agent(request):
+def agent(request, forced_key=None, pending=False):
     action, args, expected, target = request
     require(isinstance(action, str) and isinstance(args, list) and len(args) <= 4 and
             all(isinstance(x, str) and re.fullmatch(r'[A-Za-z0-9.:-]{1,253}', x) for x in args)
             and (expected == 'preview' or re.fullmatch(DIGEST, expected)), '请求格式无效。')
     require(target == machine() or (target == '' and action == 'info'), '设备身份已变化，请重新登记。')
+    require(not pending or action in ('info', 'activate'), '临时授权仅用于验证和接入。')
+    if action in ('activate', 'revoke'):
+        require(forced_key and args == [forced_key], '只能修改当前接入密钥的授权。')
+        pairing.authorize(action, forced_key)
+        return {'key_id': forced_key}
     if action == 'info':
         config = read(DOG / 'config.json')
         data = DOG / 'vps_traffic.json'
@@ -104,7 +110,9 @@ def call(device, action, args=None, expected='preview'):
         require(re.fullmatch(HOST, host), 'SSH 主机无效。')
     ssh = ['ssh', '-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oConnectTimeout=5',
            '-oClearAllForwardings=yes', '-oForwardAgent=no', '-oForwardX11=no', '-oControlPath=none',
-           '-oUpdateHostKeys=no', '-l', 'root']
+           '-oUpdateHostKeys=no', '-oPermitLocalCommand=no', '-l', 'root']
+    if device.get('key_id'):
+        ssh.extend(pairing.options(DOG, device['key_id']))
     if port:
         ssh.extend(['-p', str(node.port_number(port))])
     ssh.extend(['--', host, '/usr/local/bin/dog --device-agent'])
@@ -125,11 +133,30 @@ def forget(name, binding=None):
         devices = registry()
         require(name in devices and (binding is None or binding == devices[name]['binding']),
                 '登记信息已变化，请重新选择。')
-        del devices[name]
+        item = devices.pop(name)
+        token = item.get('key_id')
+        result = '已移除登记。远端服务和手动配置的 SSH 授权保持不变。'
+        if token:
+            try:
+                response = call(item, 'revoke', [token])
+                require(response.get('key_id') == token, '未确认撤销。')
+                result = '已移除设备并撤销专用 SSH 授权。'
+            except (Refused, AttributeError):
+                result = f'已移除登记和本机专用密钥。远端未确认撤销，请在目标机运行 dog device unjoin {token}'
         node.write(DOG / 'devices.json', node.encode(devices))
+        if token:
+            pairing.remove(DOG, token)
+        return result
 
 
 def manage(cmd='list', name='', host='', port=''):
+    if cmd == 'join' and not port:
+        pairing.join(name, host)
+        return
+    if cmd == 'unjoin' and not host and not port:
+        pairing.authorize('revoke', name)
+        print('已撤销授权', name)
+        return
     if cmd == 'list':
         print('local · 本机')
         for alias, item in registry().items():
@@ -137,8 +164,7 @@ def manage(cmd='list', name='', host='', port=''):
         return
     require(re.fullmatch(NAME, name) and name != 'local', USAGE)
     if cmd == 'remove' and not host and not port:
-        forget(name)
-        print('已移除', name)
+        print(name, forget(name))
         return
     if cmd == 'check' and not host and not port:
         devices = registry()
@@ -149,13 +175,74 @@ def manage(cmd='list', name='', host='', port=''):
     with (DOG / '.devices.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         devices = registry()
-        require(name not in devices, '名称已存在，请先移除旧设备。')
-        item = dict(host=host, port=port, binding=secrets.token_hex(8))
-        info = call(item, 'info')
-        require(re.fullmatch(DIGEST, info['machine']), '设备验证失败。')
-        devices[name] = dict(item, machine=info['machine'])
-        node.write(DOG / 'devices.json', node.encode(devices))
+        register(devices, name, host, port)
         print('已登记', name)
+
+
+def register(devices, name, host, port, token=None):
+    # Caller holds .devices.lock. Verify the actual SSH agent before saving anything.
+    require(name not in devices, '名称已存在，请先移除旧设备。')
+    item = dict(host=host, port=port, binding=secrets.token_hex(8))
+    if token:
+        item['key_id'] = token
+    info = call(item, 'info')
+    require(re.fullmatch(DIGEST, info['machine']), '设备验证失败。')
+    item['machine'] = info['machine']
+    if token:
+        response = call(item, 'activate', [token])
+        require(response['key_id'] == token, '设备授权未生效。')
+    devices[name] = item
+    node.write(DOG / 'devices.json', node.encode(devices))
+    return item
+
+
+def enroll(command, values):
+    with (DOG / '.devices.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        devices = registry()
+        pairing.cleanup(DOG, devices)
+        if command == 'begin':
+            require(len(values) in (2, 3), '请输入设备名、主机和可选端口，例如 hk 192.0.2.10 22。')
+            name, host, *ports = values
+            require(re.fullmatch(NAME, name) and name != 'local', '设备名应为 1–24 位英文、数字、下划线或连字符，首位用字母或数字。')
+            require(name not in devices, '名称已存在，请更换名称。')
+            port = str(node.port_number(ports[0])) if ports else ''
+            try:
+                host = str(ipaddress.ip_address(host))
+                require('%' not in host, '不支持带接口名的地址。')
+            except ValueError:
+                require(len(host) <= 253 and not re.fullmatch(r'[0-9.]+', host) and
+                        all(re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?', part)
+                            for part in host.split('.')), '请输入 IP、域名或 SSH 别名，不要填写账号和密码。')
+            token, script = pairing.begin(DOG, name, host, port)
+            return panel(f'➕ {name} · {host} · SSH {port or "默认端口"}\n'
+                         '新设备请在目标机 root 终端执行下方命令，安装或更新 dog、检查 233boy 并添加专用公钥。\n\n'
+                         + script + '\n\n5 分钟内将终端输出的 DOG1. 整行发回这里，即确认添加。只复制自己目标机的配对码。\n'
+                         '已配置密钥和主机信任的设备，可跳过命令直接点下方按钮。',
+                         [[['📋 复制接入命令', None, script]],
+                          [['已有 SSH 授权，直接添加', 'fleet existing ' + token]],
+                          [['取消接入', 'fleet abandon ' + token]]], 'receipt', token)
+        token = values[0]
+        context = pairing.pending(DOG, token)
+        name = context['name']
+        if command == 'abandon':
+            pairing.remove(DOG, token)
+            return panel('已取消接入。临时 SSH 授权会自动过期。', [])
+        try:
+            if command == 'pair':
+                require(len(values) == 2, '请只发送 DOG1. 开头的完整配对码。')
+                pairing.pin(DOG, token, values[1])
+            else:
+                require(command == 'existing', '无效接入请求。')
+            item = register(devices, name, context['host'], context['port'], token if command == 'pair' else None)
+        except Refused as error:
+            return panel(f'⚠️ {name} · {error}\n有效期内可重新发送目标机配对码，或取消后重试。',
+                         [[['取消接入', 'fleet abandon ' + token]]], 'receipt', token)
+        if command == 'existing':
+            pairing.remove(DOG, token)
+        else:
+            (pairing.directory(DOG, token) / 'pending.json').unlink(missing_ok=True)
+        return panel(f'✅ {name} 已连接并添加。', [[['打开设备', 'fleet info ' + name + '@' + item['binding']]]])
 
 
 def clean(value):
@@ -189,14 +276,14 @@ def render(command, ref='local', *args):
             if key != 'local':
                 row.append(['移除', 'fleet forget ' + link])
             rows.append(row)
-        rows.extend([nav, [['➕ 接入设备', 'fleet guide'], ['🏠 本机主页', 'home']]])
+        rows.extend([nav, [['➕ 添加设备', 'fleet guide'], ['🏠 本机主页', 'home']]])
         return dict(text=f'🖥 设备管理 · 共 {len(names)} 台\n点击设备查看状态，或直接管理 Realm。', rows=rows,
                     pending='', target='')
     if command == 'guide':
-        return panel('➕ 接入设备\n1. 两端安装或更新 dog，只有主控启用此机器人。\n'
-                     '2. 在主控配置 root SSH 密钥并核验目标主机指纹。\n'
-                     '3. 在主控执行 dog device add hk 目标主机 22，再刷新设备列表。\n'
-                     '请勿通过聊天发送密码、私钥或 Token。', [])
+        return panel('➕ 添加设备\n发送 设备名 IP或域名 [SSH端口]，例如 hk 192.0.2.10 22。\n'
+                     '机器人将生成一键接入命令。不要发送密码、私钥或 Bot Token。', [], 'askdevice')
+    if command in ('begin', 'pair', 'existing', 'abandon'):
+        return enroll(command, [ref, *args])
     name, _, binding = ref.partition('@')
     require(ref == 'local' or name in devices and re.fullmatch(NAME, name), '设备未登记，请使用 /devices。')
     device = devices.get(name)
@@ -212,10 +299,10 @@ def render(command, ref='local', *args):
     if command in ('forget', 'detach'):
         require(device and binding, '无法移除本机。')
         if command == 'forget':
-            return panel(title + '确认从主控移除设备？远端配置和 SSH 授权仍保留。',
+            message = '移除设备并撤销专用 SSH 密钥？' if device.get('key_id') else '确认移除设备？手动 SSH 授权仍保留。'
+            return panel(title + message,
                          [[['取消', 'fleet list'], ['确认移除', route('detach')]]])
-        forget(name, binding)
-        return panel(title + '已移除。如需撤销访问，请同步移除远端 SSH 公钥授权。', [])
+        return panel(title + forget(name, binding), [])
     states = {'missing': '未安装或不可用', 'active': '运行中', 'inactive': '已停止', 'failed': '启动失败',
               'retrying': '自动重试中'}
     if command == 'info':
@@ -300,6 +387,11 @@ def render(command, ref='local', *args):
 
 
 def main(mode, *args):
+    if mode == 'cleanup':
+        with (DOG / '.devices.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            pairing.cleanup(DOG, registry())
+        return
     if mode == 'device':
         try:
             manage(*args)
@@ -312,7 +404,7 @@ def main(mode, *args):
         if mode == '--device-agent':
             line = sys.stdin.buffer.readline(2049)
             require(len(line) <= 2048, '请求过长。')
-            response = {'result': agent(json.loads(line))}
+            response = {'result': agent(json.loads(line), args[0] if args else None, len(args) > 1)}
         elif mode == 'panel':
             actor, since, *command = args
             ctl = read(DOG / 'config.json')['notifications']['telegram']['control']

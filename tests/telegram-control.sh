@@ -277,6 +277,12 @@ sys.path.insert(0, 'notifications')
 import device
 device.DOG = Path(sys.argv[1])
 def fake(device_info, op, args=None, expected='preview'):
+    if op == 'info':
+        assert device_info['host'] == 'peer.example.org'
+        return {'machine':'b'*64}
+    if op == 'activate':
+        assert device_info['key_id'] == args[0]
+        return {'key_id':args[0]}
     assert device_info['host'] == 'example.org'
     if op == 'realm':
         return {'state':'inactive', 'boot':'enabled', 'rules':[], 'endpoints':0}
@@ -292,6 +298,28 @@ device.main('panel', *sys.argv[2:])
 PY
 }
 echo '{"hk":{"host":"example.org","binding":"abc"}}' > "$sandbox/devices.json"
+message '/adddevice fake peer.example.org' 987654
+[[ ! -e $sandbox/devices.d ]]
+message '/devices'
+click 添加设备
+message 'sg peer.example.org 2222'
+script=$(jq -er '.inline_keyboard[0][0].copy_text.text' "$sandbox/keyboard")
+[[ ${#script} -le 256 && $script == *"install.sh | bash -s -- --join "* ]]
+token=$(jq -er '.notifications.telegram.control.panel.target' "$CONFIG_FILE")
+[[ -f $sandbox/devices.d/$token/identity ]]
+! grep -q 'PRIVATE KEY' "$sandbox/replies"
+message "DOG1.$token.${script##* }" 987654
+jq -e '.sg == null' "$sandbox/devices.json" >/dev/null
+message "DOG1.$token.${script##* }"
+jq -e '.sg.port == "2222" and .sg.host=="peer.example.org" and .sg.key_id' "$sandbox/devices.json" >/dev/null
+message '/adddevice tw peer.example.org'
+click '直接添加'
+jq -e '.tw.host=="peer.example.org" and .tw.key_id==null' "$sandbox/devices.json" >/dev/null
+message '/adddevice jp peer.example.org'
+click '取消接入'
+jq -e '.jp==null' "$sandbox/devices.json" >/dev/null
+jq 'del(.tw,.sg)' "$sandbox/devices.json" > "$sandbox/old"
+mv "$sandbox/old" "$sandbox/devices.json"
 message '/devices'
 assert_config '.notifications.telegram.control.panel.actions | index("fleet realm hk@abc") != null'
 message '/realm hk'

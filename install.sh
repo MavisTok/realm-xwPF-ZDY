@@ -18,7 +18,7 @@ cleanup() {
 
 install_dependencies() {
     local missing=() tool package
-    for tool in curl tar gzip sha256sum flock python3 jq nft tc ss ip bc awk unzip cron crontab wget openssl pgrep ssh; do
+    for tool in curl tar gzip sha256sum flock python3 jq nft tc ss ip bc awk unzip cron crontab wget openssl pgrep ssh ssh-keygen; do
         command -v "$tool" >/dev/null && continue
         case "$tool" in
             tc|ss|ip) package=iproute2 ;;
@@ -27,7 +27,7 @@ install_dependencies() {
             nft) package=nftables ;;
             flock) package=util-linux ;;
             pgrep) package=procps ;;
-            ssh) package=openssh-client ;;
+            ssh|ssh-keygen) package=openssh-client ;;
             sha256sum) package=coreutils ;;
             *) package=$tool ;;
         esac
@@ -79,7 +79,7 @@ deploy() {
     fi
     stage=$(mktemp -d "$base/releases/dog.XXXXXXXX")
     mkdir "$stage/notifications"
-    for file in install.sh port-traffic-dog.sh notifications/{install-singbox,telegram,telegram-control,telegram-menu,telegram-node,telegram-users,webhook}.sh notifications/{maintenance,singbox_node,device,realm_control}.py; do
+    for file in install.sh port-traffic-dog.sh notifications/{install-singbox,telegram,telegram-control,telegram-menu,telegram-node,telegram-users,webhook}.sh notifications/{maintenance,singbox_node,device,realm_control,pairing}.py; do
         [[ -s $src/$file && ! -L $src/$file ]] || die "缺少模块 $file"
         install -m 700 "$src/$file" "$stage/$file"
         case $file in
@@ -122,10 +122,21 @@ main() {
     [[ -f /etc/debian_version && -d /run/systemd/system ]] || die '需要使用 systemd 的 Debian 或 Ubuntu'
     local local_install=false
     if [[ ${1:-} == --local ]]; then local_install=true; shift; fi
-    [[ $# == 0 || ( $# == 1 && $1 == --dog-only ) ]] || die '用法：bash install.sh [--local] [--dog-only]'
+    if [[ ${1:-} == --join ]]; then
+        [[ $# == 3 && $2 =~ ^[0-9]{10}$ && $3 =~ ^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$ ]] ||
+            die '接入参数无效，请在 Telegram 中重新生成命令'
+        local now
+        now=$(date +%s)
+        (( 10#$2 > now && 10#$2 <= now + 330 )) || die '接入命令已过期，请校时并重新添加设备'
+    else
+        [[ $# == 0 || ( $# == 1 && $1 == --dog-only ) ]] || die '用法：bash install.sh [--local] [--dog-only | --join 截止时间 公钥]'
+    fi
     if [[ $local_install == true ]]; then
         install_dependencies
         deploy "$@"
+        if [[ ${1:-} == --join ]]; then
+            "$entry" device join "$2" "$3"
+        fi
     else
         if ! command -v curl >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then
             apt-get update -qq

@@ -36,24 +36,28 @@ curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/instal
 
 ## 一个 Telegram 机器人管理多台服务器
 
-所有机器先安装流量狗，已安装的执行 `dog update`。只在主控机运行 `dog` → **7 → 3**，为这个机器人开启管理员私聊。主控通过 SSH 访问其他机器，无需在被管机配置 Bot Token。
+### 从 Telegram 一键接入
 
-在主控机配置好 root SSH 密钥并核验目标主机指纹后，登记设备。示例中的 `hk` 是设备名，`hk-server` 是 SSH 别名，也可以填写域名或 IP。
+主控机安装流量狗或执行 `dog update`，再运行 `dog` → **7 → 3** 开启管理员私聊。**只在主控机配置这个机器人**。
 
-```bash
-dog device add hk hk-server
-dog device check hk
-```
+1. 管理员私聊发送 `/adddevice hk 192.0.2.10 22`，将示例地址和端口替换为目标机的 SSH 地址和端口。也可以打开 `/devices` → **添加设备**。
+2. 点击 **复制接入命令**，在目标机 root 终端执行一次。全新服务器会自动安装流量狗、检查并按需补装 233boy、写入受限 SSH 公钥。
+3. 在 **5 分钟内**将终端输出的 `DOG1.` 开头的整行配对码发回当前私聊。验证成功后点 **打开设备**。
+
+如果目标机已有流量狗，且主控已配置可用的 root SSH 密钥和主机信任，可在第 1 步后点 **已有 SSH 授权，直接添加**，全程在 TG 完成。
+
+一键接入为每台设备生成独立密钥，私钥留在主控机。只在自己的目标机执行自己生成的命令，不要向机器人发送密码、私钥或 Bot Token。目标机需已开启 SSH 并允许 root 公钥认证。
 
 | 管理员私聊 | 可用操作 |
 | --- | --- |
-| `/devices` | 选择设备、查看接入说明或移除登记 |
+| `/devices` | 添加、选择或移除设备 |
+| `/adddevice hk 192.0.2.10 22` | 生成专用接入命令，或用已有 SSH 授权直接登记 |
 | `/device hk` | 查看整机和端口流量，添加、暂停、恢复、删除节点 |
 | `/realm`、`/realm hk` | 管理本机或指定设备的 Realm，启停或重启服务，添加、暂停、启用和删除普通中转规则 |
 
 Realm 需在目标机[单独安装](#realm)。设备面板的操作只作用于标题中的设备。原有 `/nodes`、`/port` 等文字命令仍操作主控机。升级前请确认现有管理员可以受托管理这些服务。
 
-[SSH 密钥与接入步骤](docs/port-traffic-dog-README.md#devices) · [Realm 规则示例与限制](docs/port-traffic-dog-README.md#realm-control)
+[接入、撤销与故障排查](docs/port-traffic-dog-README.md#devices) · [Realm 规则示例与限制](docs/port-traffic-dog-README.md#realm-control)
 
 ## 管理节点
 

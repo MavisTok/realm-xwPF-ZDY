@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 
-readonly SCRIPT_VERSION="1.6.0"
+readonly SCRIPT_VERSION="1.7.0"
 readonly SCRIPT_NAME="端口流量狗"
 readonly SCRIPT_PATH="$(realpath "$0")"
 readonly TELEGRAM_CONTROL="$(dirname "$SCRIPT_PATH")/notifications/telegram-control.sh"
@@ -3174,7 +3174,10 @@ export_config() {
 
     collect_vps_traffic
 
-    cp -r "$CONFIG_DIR" "$package_dir"
+    # 设备私钥和登记仅属于本机，配置迁移不得携带。
+    mkdir -m 700 "$package_dir"
+    find "$CONFIG_DIR" -mindepth 1 -maxdepth 1 ! -name 'devices.d' ! -name 'devices.json' \
+        -exec cp -a -t "$package_dir" -- {} +
 
     cat > "$package_dir/package_info.txt" << EOF
 ===================
@@ -3317,9 +3320,12 @@ import_config() {
 
     
     echo "正在导入新配置..."
-    rm -rf "$CONFIG_DIR" 2>/dev/null || true
-    mkdir -p "$(dirname "$CONFIG_DIR")"
-    cp -r "$extracted_config" "$CONFIG_DIR"
+    # 保留本机登记和密钥，忽略外部包内的同名路径。
+    mkdir -p "$CONFIG_DIR"
+    find "$CONFIG_DIR" -mindepth 1 -maxdepth 1 ! -name 'devices.d' ! -name 'devices.json' \
+        -exec rm -rf -- {} +
+    find "$extracted_config" -mindepth 1 -maxdepth 1 ! -name 'devices.d' ! -name 'devices.json' \
+        -exec cp -a -t "$CONFIG_DIR" -- {} +
     chmod 700 "$CONFIG_DIR"
     # 不从备份继承远程管理授权。
     update_config 'del(.notifications.telegram.control)'
@@ -3883,7 +3889,7 @@ main() {
     if [ $# -gt 0 ]; then
         case $1 in
             --check-deps)
-                for tool in nft tc ss ip jq awk cron crontab curl wget bc unzip python3 flock ssh; do
+                for tool in nft tc ss ip jq awk cron crontab curl wget bc unzip python3 flock ssh ssh-keygen; do
                     command -v "$tool" >/dev/null || { echo "缺少 $tool，请运行 dog update"; exit 1; }
                 done
                 python3 -I -c 'from zoneinfo import ZoneInfo; ZoneInfo("Asia/Shanghai")'
@@ -3908,7 +3914,7 @@ main() {
                 echo "  --install-233boy          检测并补装节点管理脚本"
                 echo "  --send-status             发送所有启用的状态通知"
                 echo "  --send-telegram-status    发送Telegram状态通知"
-                echo "  device list|add|check|remove   管理 Telegram 远程设备（SSH）"
+                echo "  device list|add|check|remove|unjoin   管理 Telegram 远程设备（SSH）"
                 echo "  --telegram-poll           轮询管理员私聊命令（cron 用）"
                 echo "  --send-webhook-status     发送Webhook状态通知"
                 echo "  --reset-port PORT         重置指定监控项流量（支持端口/端口段/端口组）"
