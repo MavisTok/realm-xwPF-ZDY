@@ -1,10 +1,46 @@
-# Realm 全功能一键网络转发管理,纯脚本快速搭建中转服务器
+<p align="center">
+  <img src="docs/port-traffic-dog.png" width="152" alt="端口流量狗标志">
+</p>
 
-[中文](README.md) | [English](docs/README_EN.md) | [端口流量狗脚本介绍](docs/port-traffic-dog-README.md)
+<h1 align="center">端口流量狗 · Realm xwPF</h1>
+
+<p align="center">
+  在服务器终端或 Telegram 私聊里管理 sing-box 节点、流量配额和带宽。<br>
+  <a href="https://github.com/MavisTok/realm-xwPF-ZDY/raw/refs/heads/main/port-traffic-dog-tg.tar.gz"><strong>下载增强版升级包</strong></a> ·
+  <a href="docs/port-traffic-dog-README.md">使用手册</a> ·
+  <a href="CHANGELOG.md">更新日志</a> ·
+  <a href="#realm">Realm 转发</a> ·
+  <a href="docs/README_EN.md">Realm in English</a>
+</p>
+
+## 管理节点
+
+已有托管安装可在服务器运行 `dog`，选择 **8. sing-box 节点管理**。启用 Telegram 双向管理后，管理员也可私聊机器人发送 `/nodes`，查看监听状态、端口和关联监控。
+
+| 想做什么 | 管理员私聊示例 | 执行结果 |
+| --- | --- | --- |
+| 新建节点 | `/addnode reality 10001` | 生成独立凭据，关联已有监控或新建双向监控 |
+| 暂停使用 | `/pause 10001` | 停止监听，保留配置和授权，重启后仍暂停 |
+| 恢复使用 | `/resume 10001` | 恢复原凭据，继续执行配额、限速和到期规则 |
+| 更换端口 | `/node 10001 20001` | 迁移累计流量、已用配额和用户授权 |
+| 删除节点 | `/delnode 10001` | 删除节点文件并撤销端口授权，保留监控和历史数据 |
+
+以上是独立示例。节点变更需要确认，除删除已暂停节点外，操作会重启整个 sing-box 服务。**删除监控**使用独立命令 `/delete`，不会删除节点。
+
+## 升级端口流量狗
+
+1. 确认 Debian 或 Ubuntu 服务器已有流量狗配置、监控表和定时任务。管理节点还需要同机安装 [233boy/sing-box](https://github.com/233boy/sing-box)，支持标准单端口直连配置。
+2. 备份配置和 root 的 crontab。按[升级步骤](docs/port-traffic-dog-README.md#upgrade)将主脚本和整个 `notifications/` 目录一起更新。增强版不会自动初始化空机。
+3. 运行 `dog` 查看菜单。要使用手机管理，按[授权指南](docs/port-traffic-dog-README.md#telegram-control)开启机器人私聊。已有管理员在升级后会获得节点增删和服务重启权限。
+
+[协议与凭据](docs/port-traffic-dog-README.md#nodes) · [用户授权](docs/port-traffic-dog-README.md#access) · [全部私聊命令](docs/port-traffic-dog-README.md#commands)
 
 ---
 
-> 🚀 **网络转发管理脚本** - 同步官方 Realm 最新版全部功能，网络链路测试，端口流量狗，保持极简本质,可视化规则操作提高效率，纯脚本构建网络转发服务
+<a id="realm"></a>
+## Realm 转发与链路测试
+
+本仓库基于 [zywe03/realm-xwPF](https://github.com/zywe03/realm-xwPF)。下方保留上游 Realm 的安装和转发说明。上游一键安装及菜单按需下载的是原版脚本，增强版请使用页首升级包。
 
 ## 脚本界面预览
 
@@ -77,7 +113,7 @@ DTAG
 
 </details>
 
-## 快速开始
+## Realm 快速开始
 
 ### 一键安装
 
@@ -92,7 +128,7 @@ wget -qO- https://v6.gh-proxy.org/https://raw.githubusercontent.com/zywe03/realm
 ```
 若加速源失效，可多次重试或更换其他具有内置加速功能的代理源
 
-## 无法联网的离线安装
+## Realm 离线安装
 
 <details>
 <summary>点击展开离线安装方法</summary>
@@ -353,7 +389,7 @@ IP地址：MPTCP协议需要知道可以使用哪些IP地址建立子流
     ├── realm-health-check.service       # 健康检查服务
     └── realm-health-check.timer         # 健康检查定时器
 
-端口流量狗（选择端口流量狗时下载）
+端口流量狗上游原版（选择端口流量狗时下载）
 ├── /usr/local/bin/port-traffic-dog.sh   # 端口流量狗脚本
 ├── /usr/local/bin/dog                   # 快捷启动命令
 └── /etc/port-traffic-dog/

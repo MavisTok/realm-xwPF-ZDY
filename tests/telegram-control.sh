@@ -1,0 +1,348 @@
+#!/usr/bin/env bash
+# 离线回归：只在临时目录读写；不访问 Telegram、系统 crontab 或真实网卡。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+(( BASH_VERSINFO[0] >= 5 )) || { echo '请用 Bash 5 运行'; exit 1; }
+sandbox=$(mktemp -d)
+trap 'rm -rf "$sandbox"' EXIT
+# 保留主脚本实际的配置写入、解析和格式化函数，不执行安装入口。
+# shellcheck disable=SC1090
+source <(awk -v dir="$sandbox" '/^readonly CONFIG_DIR=/{print "readonly CONFIG_DIR=\"" dir "\""; next} /^main "\$@"/{exit} {print}' port-traffic-dog.sh)
+source notifications/telegram-control.sh
+if [[ $OSTYPE == darwin* ]]; then
+    flock() { :; }
+    mv() { if [[ $1 == -fT ]]; then shift; fi; command mv "$@"; }
+    get_beijing_time() { if [[ $1 == -Iseconds ]]; then echo 2026-01-01; else date "$@"; fi; }
+fi
+crontab() {
+    if [[ $1 == -l ]]; then command awk '1' "$sandbox/cron"; else cp "$1" "$sandbox/cron"; fi
+}
+nft() {
+    case $1 in
+        list) awk '1' "$sandbox/nft" ;;
+        reset) echo "$*" >> "$sandbox/resets"; [[ ! -f $sandbox/fail ]] ;;
+        *) return 1 ;;
+    esac
+}
+add_nftables_rules() {
+    local name
+    name="port_$(get_counter_key "$1")_out"
+    printf 'counter %s {\npackets 1 bytes 42\n}\ncounter name "%s"\n' "$name" "$name" >> "$sandbox/nft"
+}
+remove_nftables_rules() { echo 'table inet monitor {' > "$sandbox/nft"; }
+remove_nftables_quota() { :; }
+apply_nftables_quota() { echo "quota name \"port_${1}_quota\"" >> "$sandbox/nft"; }
+remove_expiry_block() { :; }
+apply_tc_limit() { [[ $2 == 20mbit ]]; }
+remove_tc_limit() { :; }
+tg_api() {
+    case $1 in
+        getUpdates)
+            [[ $* == *callback_query* ]] || return 1
+            if [[ $* == *offset=-1* ]]; then echo '{"ok":true,"result":[{"update_id":19}]}'
+            elif [[ $* == *offset=20* ]]; then awk '1' "$sandbox/messages"
+            else return 1; fi ;;
+        sendMessage|editMessageText)
+            echo "$*" >> "$sandbox/replies"
+            local arg
+            for arg in "$@"; do
+                if [[ $arg == reply_markup=* ]]; then
+                    printf '%s\n' "${arg#reply_markup=}" > "$sandbox/keyboard"
+                fi
+            done
+            echo '{"ok":true,"result":{"message_id":42}}' ;;
+        answerCallbackQuery) echo "$*" >> "$sandbox/answers"; echo '{"ok":true}' ;;
+        *) return 1 ;;
+    esac
+}
+assert_config() { jq -e "$1" "$CONFIG_FILE" >/dev/null || { echo "配置不符: $1"; exit 1; }; }
+expect() {
+    local actual
+    actual=$(tg_command "$1") || { echo "命令执行错误：$1"; exit 1; }
+    [[ $actual == *"$2"* ]] || { echo "命令 $1 应包含 $2，实际：$actual"; exit 1; }
+}
+printf '%s\n' '5 0 1 * * port-traffic-dog.sh --reset-port 8080' > "$sandbox/cron"
+printf '%s\n' 'table inet monitor {' > "$sandbox/nft"
+printf '%s\n' '{"ports":{"00":{"name":"整机"}},"nftables":{"table_name":"monitor","family":"inet"},"notifications":{"telegram":{"bot_token":"123:abc","chat_id":"-10","status_notifications":{"enabled":true}}}}' > "$CONFIG_FILE"
+expect '/add 0' '端口无效'
+expect '/delete 00 CONFIRM' '整机只读'
+expect '/add 65536' '端口无效'
+expect '/add 80;443' '端口无效'
+expect '/add 443,80 网站' '已完成'
+expect '/port 80,443' '42B'
+expect '/list' '网站'
+expect '/status' '整机流量'
+expect '/port 00' '整机流量'
+expect '/add 70-90' '操作失败' 2>/dev/null
+expect '/delete 443,80' 'CONFIRM'
+assert_config '.ports["80,443"].remark == "网站"'
+expect '/delete 443,80 CONFIRM' '已删除'
+expect '/add 80' '已完成'
+expect '/remark 80 "测试" <A&B> $(false)' '测试'
+assert_config '.ports["80"].remark == "\"测试\" <A&B> $(false)"'
+expect '/quota 80 021GB' '正整数'
+expect '/quota 80 100GB' '已完成'
+assert_config '.ports["80"].quota.reset_day == 1'
+grep -q -- '--reset-port 8080' "$sandbox/cron"
+expect '/rate 80 20Mbps' '已完成'
+expect '/rate 80 30Mbps' '操作失败'
+assert_config '.ports["80"].bandwidth_limit.rate == "20Mbps"'
+expect '/expiry 80 invalid' '有效日期'
+expect '/expiry 80 0' '已完成'
+expect '/reset 80' 'CONFIRM'
+[[ ! -f $sandbox/resets ]]
+expect '/reset 80 CONFIRM' '已完成'
+grep -q 'reset quota inet monitor port_80_quota' "$sandbox/resets"
+touch "$sandbox/fail"
+expect '/reset 80 CONFIRM' '操作失败'
+rm "$sandbox/fail"
+tg_configure_control <<< $'1\n123456\ny' >/dev/null
+assert_config '.notifications.telegram.control.offset == 20'
+grep -q -- '--telegram-poll' "$sandbox/cron"
+jq -n '
+  def msg($i): {update_id:$i, message:{date:(now|floor),chat:{type:"private",id:123456},from:{id:123456,is_bot:false},text:"/delete 80 CONFIRM"}};
+  {ok:true,result:[msg(19), (msg(20)|.message.from.id=200), (msg(21)|.message.chat.type="group"),
+    (msg(22)|.message.chat.id=200), (msg(23)|.message.forward_origin={}), (msg(24)|.message.date=1),
+    (msg(25)|.message.from.is_bot=true), (msg(26)|.message.text+="\n"),
+    (msg(27)|.message.text="/remark 80 来自管理员"), msg(27)]}' > "$sandbox/messages"
+# 第一批结束后模拟断网，确认重复 update_id、非管理员与历史消息均无副作用。
+tg_poll && exit 1
+assert_config '.notifications.telegram.control.offset == 28 and .ports["80"].remark == "来自管理员"'
+[[ $(grep -c 'chat_id=123456' "$sandbox/replies") == 1 ]]
+# 取实际下发的按钮数据进行回放，覆盖跨轮询状态、授权、过期和二次确认。
+tg_admin=123456; tg_token=123:abc; tg_since=$(jq -r '.notifications.telegram.control.since' "$CONFIG_FILE")
+seq_id=28
+message() {
+    tg_dispatch "$(jq -cn --arg text "$1" --argjson uid "${2:-123456}" '{message:{date:(now|floor),chat:{type:"private",id:$uid},from:{id:$uid,is_bot:false},text:$text}}')" "$((seq_id++))"
+}
+button() {
+    jq -er --arg label "$1" '.inline_keyboard[][] | select(.text|contains($label)) | .callback_data' "$sandbox/keyboard"
+}
+click_data() {
+    local payload
+    payload=$(jq -cn --arg data "$1" --argjson from "${2:-123456}" --argjson mid "${3:-42}" --argjson chat "${4:-123456}" '
+        {callback_query:{id:"abc",from:{is_bot:false,id:$from},message:{message_id:$mid,date:now,chat:{type:"private",id:$chat},from:{id:123}},data:$data}}')
+    tg_dispatch "$payload" "$((seq_id++))"
+}
+click() {
+    local data
+    data=$(button "$1") || { echo "未找到按钮 $1"; exit 1; }
+    [[ $data =~ ^dog:[0-9]+:[0-9]+$ && ${#data} -le 64 ]]
+    click_data "$data"
+}
+message /start
+click '端口列表'
+click '80  '
+click '备注'
+message '网页 测试'
+assert_config '.ports["80"].remark == "网页 测试"'
+click '限速'
+click '20Mbps'
+click '配额'
+message '200GB'
+assert_config '.ports["80"].quota.monthly_limit == "200GB"'
+click '清零流量'
+confirm=$(button '确认执行')
+: > "$sandbox/resets"
+click_data "$confirm" 987654
+click_data "$confirm" 123456 888
+[[ ! -s $sandbox/resets ]]
+click_data "$confirm"
+click_data "$confirm"
+[[ $(grep -c 'reset quota' "$sandbox/resets") == 1 ]]
+click '删除监控'
+click '取消'
+assert_config '.ports["80"] != null'
+click '主页'
+click '通知设置'
+click '关闭推送'
+click '15m'
+click '开启推送'
+assert_config '.notifications.telegram.status_notifications.enabled and .notifications.telegram.status_notifications.interval == "15m"'
+grep -q -- '--telegram-poll' "$sandbox/cron"
+grep -Fq '*/15 * * * *' "$sandbox/cron"
+click '主页'
+click '添加监控'
+message '443 个人网站'
+assert_config '.ports["443"].remark == "个人网站"'
+click '备注'
+update_config '.notifications.telegram.control.panel.expires = 0'
+message '过期消息'
+assert_config '.ports["443"].remark == "个人网站"'
+message /menu
+click '查询端口'
+message '443'
+click '删除监控'
+update_config '.ports["443"].remark = "本地修改"'
+click '确认执行'
+assert_config '.ports["443"].remark == "本地修改"'
+message /menu
+update_config 'reduce range(1000;1010) as $i (.; .ports[$i|tostring]={name:"test"})'
+click '流量总览'
+click '下页'
+click '上页'
+click '主页'
+# 多用户隔离、只读权限、批量授权失败原子性及删除监控后的权限回收。
+click '用户管理'
+click '➕ 授权'
+message '987654 80 443'
+assert_config '.notifications.telegram.control.viewers["987654"].ports | sort == ["443","80"]'
+message '/grant 555555 00'
+message '/grant 555555 443 9999'
+message '/grant 123456 443'
+assert_config '(.notifications.telegram.control.viewers | keys) == ["987654"]'
+message '/grant 555555 443'
+# 节点操作只在二次确认时执行，模拟 driver，不读取本机 sing-box 配置。
+tg_node_driver() {
+    printf '%s\n' "$tg_actor $*" >> "$sandbox/moves"
+    if [[ $1 == list ]]; then
+        echo '[{"port":"443","protocol":"Socks","address":"::","monitored":true,"paused":false},{"port":"2222","protocol":"TUIC","address":"::","monitored":false,"paused":true}]'
+        return
+    fi
+    if [[ $4 == preview ]]; then printf '%064d\n' 1; else echo '已完成模拟迁移'; fi
+}
+message '/move 443 12345' 555555
+[[ ! -e $sandbox/moves ]]
+message '/grantmove 555555 443'
+message '/grantmove 987654 443'
+assert_config '.notifications.telegram.control.viewers["555555"].editable == ["443"] and .notifications.telegram.control.viewers["987654"].editable == []'
+message '/move 443 12345 127.0.0.1' 555555
+message '/move 80 12345' 555555
+[[ ! -e $sandbox/moves ]]
+message '/port 443' 555555
+click_data "$(button '修改端口')" 555555 42 555555
+message '12345' 555555
+confirm_move=$(button '确认迁移')
+click_data "$confirm_move" 987654 42 987654
+message 'nodeapply 443 12345 - fake' 555555
+[[ $(wc -l < "$sandbox/moves") -eq 1 ]]
+click_data "$confirm_move" 555555 42 555555
+click_data "$confirm_move" 555555 42 555555
+[[ $(grep -c '^555555 443 12345 - 0' "$sandbox/moves") == 1 ]]
+message '/move 443 23456' 555555
+confirm_move=$(button '确认迁移')
+message '/revokemove 555555 443'
+click_data "$confirm_move" 555555 42 555555
+assert_config '.notifications.telegram.control.viewers["555555"].editable==[] and .notifications.telegram.control.viewers["555555"].ports==["443"]'
+[[ $(wc -l < "$sandbox/moves") -eq 3 ]]
+message '/node 443 11223 192.0.2.2'
+click '确认迁移'
+grep -q '^123456 443 11223 192.0.2.2 0' "$sandbox/moves"
+# 节点管理只允许管理员，文字确认、越权及重放均不能触发执行。
+message '/pause 443' 987654
+message '/addnode ss 443' 555555
+message '/delnode 443' 555555
+message '/nodes' 555555
+[[ $(wc -l < "$sandbox/moves") -eq 5 ]]
+message '/menu'
+click '节点管理'
+click '443 · Socks'
+click '暂停节点'
+pause_button=$(button '确认暂停')
+click_data "$pause_button" 987654 42 987654
+! grep -q 'pause 443 - 0' "$sandbox/moves"
+click_data "$pause_button"
+click_data "$pause_button"
+[[ $(grep -c 'pause 443 - 0' "$sandbox/moves") == 1 ]]
+click '节点列表'
+click '2222 · TUIC'
+click '恢复节点'
+click '确认恢复'
+grep -q 'resume 2222 - 0' "$sandbox/moves"
+message '/delnode 443'
+click '取消'
+! grep -q 'delete 443 - 0' "$sandbox/moves"
+message '/delnode 443 CONFIRM'
+! grep -q 'delete 443 - 0' "$sandbox/moves"
+message '/nodes'
+click '443 · Socks'
+click '删除节点'
+click '确认删除'
+grep -q 'delete 443 - 0' "$sandbox/moves"
+click '主页'
+click '添加节点'
+click 'reality'
+message '24443'
+click '确认添加'
+grep -q 'add 24443 reality 0' "$sandbox/moves"
+message '/addnode ss 44444'
+click '确认添加'
+grep -q 'add 44444 ss 0' "$sandbox/moves"
+message '/users'
+admin_data=$(button '987654 ·')
+grep -q 'editMessageText' "$sandbox/replies"
+: > "$sandbox/replies"
+message /id 777777
+grep -q 'chat_id=777777.*777777' "$sandbox/replies"
+message /status 987654
+viewer_data=$(button '80 ·')
+click_data "$viewer_data" 987654 42 987654
+grep -q '本期流量：42B' "$sandbox/replies"
+grep -q '月配额：200GB' "$sandbox/replies"
+assert_config '.notifications.telegram.control.panel.actions | index("user 987654 0") != null'
+message /list 555555
+click_data "$admin_data" 555555 42 555555
+click_data "$viewer_data" 555555 42 555555
+message '/port 80' 555555
+message '/port 00' 987654
+message '/delete 80 CONFIRM' 987654
+message '/grant 555555 80' 987654
+message '/users' 555555
+message '/remark 443 越权' 555555
+assert_config '.ports["80"] != null and .ports["443"].remark=="本地修改" and .notifications.telegram.control.viewers["555555"].ports==["443"]'
+grep -q '无权查看' "$sandbox/replies"
+if grep -Eq '网页 测试|本地修改|整机|1009|用户管理|chat_id=123456' "$sandbox/replies"; then exit 1; fi
+click_data "$admin_data"
+click '收回 · 443'
+assert_config '.notifications.telegram.control.viewers["987654"].ports == ["80"]'
+message '/grant 987654 443'
+message '/revoke 987654 443'
+message '/users'
+click '555555 ·'
+click '移除用户'
+click '确认移除'
+assert_config '.notifications.telegram.control.viewers["555555"] == null'
+message '/status' 987654
+viewer_data=$(button '80 ·')
+message /menu
+click '到期管理'
+click '80  '
+click '取消限制'
+click '删除监控'
+click '确认执行'
+assert_config '.ports["80"] == null and .notifications.telegram.control.viewers["987654"] == null'
+message '/add 80 新客户'
+: > "$sandbox/replies"
+click_data "$viewer_data" 987654 42 987654
+message '/port 80' 987654
+[[ ! -s $sandbox/replies ]]
+message '/add 9000-9020,9090 测试组'
+message '/grant 987654 9090,9000-9020'
+message '/port 9001' 987654
+grep -q '无权查看' "$sandbox/replies"
+message '/port 9090,9000-9020' 987654
+grep -q '监控项 9000-9020,9090 · 只读' "$sandbox/replies"
+message '/revoke 987654 all'
+assert_config '.notifications.telegram.control.viewers == {}'
+update_config '.notifications.telegram.chat_id="987654"'
+message '/grant 987654 80'
+assert_config '.notifications.telegram.control.viewers == {}'
+update_config '.notifications.telegram.chat_id="-10"'
+grep -q '面板已失效' "$sandbox/answers"
+disable_telegram_control
+assert_config '.notifications.telegram.control == null and .notifications.telegram.status_notifications.enabled'
+if grep -q -- '--telegram-poll' "$sandbox/cron"; then exit 1; fi
+source notifications/telegram.sh
+(
+    sleep() { :; }
+    curl() {
+        local config
+        read -r config
+        [[ $config == 'url = "https://api.telegram.org/bot456:secret/sendMessage"' ]] || return 1
+        echo '{"ok":true}'
+    }
+    telegram_configure_bot <<< $'456:secret\n-30\n测试\n\n4'
+) >/dev/null 2>&1
+assert_config '.notifications.telegram.bot_token == "456:secret" and .notifications.telegram.chat_id == "-30"'
+grep -q 'Telegram消息发送成功' "$sandbox/logs/notification.log"
+echo 'Telegram 离线回归测试通过'

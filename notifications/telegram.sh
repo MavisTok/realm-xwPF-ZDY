@@ -1,7 +1,5 @@
 #!/bin/bash
 
-# Telegram通知模块
-
 # 网络参数：防止重复source时的readonly冲突
 if [[ -z "${TELEGRAM_MAX_RETRIES:-}" ]]; then
     readonly TELEGRAM_MAX_RETRIES=2
@@ -21,8 +19,14 @@ send_telegram_message() {
     local chat_id=$(jq -r '.notifications.telegram.chat_id // ""' "$CONFIG_FILE" 2>/dev/null || echo "")
     local api_host=$(jq -r '.notifications.telegram.api_host // "https://api.telegram.org"' "$CONFIG_FILE" 2>/dev/null || echo "https://api.telegram.org")
 
-    if [ -z "$bot_token" ] || [ -z "$chat_id" ]; then
+    if ! [[ $bot_token =~ ^[0-9]+:[A-Za-z0-9_-]+$ && $api_host =~ ^https?://[a-zA-Z0-9._:/-]+$ && $chat_id =~ ^-?[0-9]+$ ]]; then
         log_notification "Telegram配置不完整"
+        return 1
+    fi
+
+    # 全量推送含所有端口与备注，不能发给只读用户。
+    if ! jq -e --arg id "$chat_id" '.notifications.telegram.control.viewers[($id|sub("^0+";""))] == null' "$CONFIG_FILE" >/dev/null; then
+        log_notification '拒绝向只读用户发送全量 Telegram 通知'
         return 1
     fi
 
@@ -33,14 +37,13 @@ send_telegram_message() {
 
     # 重试机制；text 用 --data-urlencode 整体编码，备注里的 & + % 换行等才不会被表单解析破坏
     while [ $retry_count -le $TELEGRAM_MAX_RETRIES ]; do
-        local response=$(curl -s --connect-timeout $TELEGRAM_CONNECT_TIMEOUT --max-time $TELEGRAM_MAX_TIMEOUT -X POST \
-            "${api_host}/bot${bot_token}/sendMessage" \
+        local response=$(curl -q -s --connect-timeout $TELEGRAM_CONNECT_TIMEOUT --max-time $TELEGRAM_MAX_TIMEOUT -X POST \
+            --config - \
             --data-urlencode "chat_id=${chat_id}" \
             --data-urlencode "text=${message}" \
             -d "parse_mode=HTML" \
-            2>/dev/null)
+            2>/dev/null <<< "url = \"${api_host}/bot${bot_token}/sendMessage\"")
 
-        # Telegram API成功响应的标准判断
         if echo "$response" | grep -q '"ok":true'; then
             if [ $retry_count -gt 0 ]; then
                 log_notification "Telegram消息发送成功 (重试第${retry_count}次后成功)"
@@ -68,7 +71,6 @@ telegram_send_status_notification() {
         return 1
     fi
 
-    # 使用HTML格式消息
     local server_name=$(jq -r '.notifications.telegram.server_name // ""' "$CONFIG_FILE" 2>/dev/null || echo "$(hostname)")
     local message=$(format_status_message "$server_name")
     if send_telegram_message "$message"; then
@@ -112,13 +114,11 @@ telegram_configure() {
         local status_notifications_enabled=$(jq -r '.notifications.telegram.status_notifications.enabled // false' "$CONFIG_FILE")
         local bot_token=$(jq -r '.notifications.telegram.bot_token // ""' "$CONFIG_FILE")
 
-        # 判断配置状态
         local config_status="[未配置]"
         if [ -n "$bot_token" ] && [ "$bot_token" != "" ] && [ "$bot_token" != "null" ]; then
             config_status="[已配置]"
         fi
 
-        # 判断开关状态
         local enable_status="[关闭]"
         if [ "$status_notifications_enabled" = "true" ]; then
             enable_status="[开启]"
@@ -170,8 +170,7 @@ telegram_configure_bot() {
 
     if [ "$current_token" != "" ] && [ "$current_token" != "null" ]; then
         # 安全显示：隐藏Token中间部分防止泄露
-        local masked_token="${current_token:0:10}...${current_token: -10}"
-        echo -e "${GREEN}当前Token: $masked_token${NC}"
+        echo "Bot 凭据已配置"
     fi
     if [ "$current_chat_id" != "" ] && [ "$current_chat_id" != "null" ]; then
         echo -e "${GREEN}当前Chat ID: $current_chat_id${NC}"
@@ -184,7 +183,8 @@ telegram_configure_bot() {
     fi
     echo
 
-    read -p "请输入Bot Token: " bot_token
+    read -rs -p "请输入Bot Token: " bot_token
+    echo
     if [ -z "$bot_token" ]; then
         echo -e "${RED}Token不能为空${NC}"
         sleep 2
@@ -215,7 +215,7 @@ telegram_configure_bot() {
     fi
 
     local default_server_name=$(hostname)
-    read -p "请输入服务器名称 (回车默认: $default_server_name): " server_name
+    read -r -p "请输入服务器名称 (回车默认: $default_server_name): " server_name
     if [ -z "$server_name" ]; then
         server_name="$default_server_name"
     fi
@@ -226,31 +226,41 @@ telegram_configure_bot() {
         api_host="https://api.telegram.org"
     fi
     # 校验：必须 http(s) 开头且无空白，避免拼接出非法请求 URL
-    if ! [[ "$api_host" =~ ^https?://[^[:space:]]+$ ]]; then
+    if ! [[ "$api_host" =~ ^https?://[a-zA-Z0-9._:/-]+$ ]]; then
         echo -e "${RED}API Host格式错误，必须以 http:// 或 https:// 开头${NC}"
         sleep 2
         telegram_configure_bot
         return
     fi
 
-    # 原子性配置更新：确保配置完整性
-    update_config ".notifications.telegram.bot_token = \"$bot_token\" |
-        .notifications.telegram.chat_id = \"$chat_id\" |
-        .notifications.telegram.api_host = \"$api_host\" |
-        .notifications.telegram.server_name = \"$server_name\" |
+    echo -e "${BLUE}=== 状态通知间隔设置 ===${NC}"
+    local interval
+    interval=$(select_notification_interval)
+
+    # 切换接收命令的机器人或 API 时，旧授权不能自动转移。
+    if [[ "$bot_token" != "$current_token" || "$api_host" != "$current_api_host" ]] &&
+        jq -e '.notifications.telegram.control.enabled == true' "$CONFIG_FILE" >/dev/null; then
+        disable_telegram_control || return 1
+        echo "已关闭双向管理，请重新授权。"
+    fi
+
+    # 值经 --arg 传入：server_name 等自由文本里的引号会破坏 jq 表达式
+    if ! update_config --rawfile token /dev/fd/6 --arg chat "$chat_id" --arg api "$api_host" --arg name "$server_name" --arg interval "$interval" \
+        "select(.notifications.telegram.control.viewers[(\$chat|sub(\"^0+\";\"\"))] == null) |
+        .notifications.telegram.bot_token = (\$token | rtrimstr(\"\\n\")) |
+        .notifications.telegram.chat_id = \$chat |
+        .notifications.telegram.api_host = \$api |
+        .notifications.telegram.server_name = \$name |
         .notifications.telegram.enabled = true |
-        .notifications.telegram.status_notifications.enabled = true"
+        .notifications.telegram.status_notifications.enabled = true |
+        .notifications.telegram.status_notifications.interval = \$interval" 6<<< "$bot_token"; then
+        echo -e "${RED}✗ 基本配置保存失败。推送目标不能是只读用户，请检查目标 ID、配置文件及写入权限。${NC}"
+        return 1
+    fi
 
     echo -e "${GREEN}基本配置保存成功！${NC}"
-    echo
-
-    echo -e "${BLUE}=== 状态通知间隔设置 ===${NC}"
-    local interval=$(select_notification_interval)
-
-    update_config ".notifications.telegram.status_notifications.interval = \"$interval\""
     echo -e "${GREEN}状态通知间隔已设置为: $interval${NC}"
 
-    # 立即生效
     setup_telegram_notification_cron
 
     echo

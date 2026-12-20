@@ -1,10 +1,12 @@
 #!/bin/bash
 
 set -euo pipefail
+umask 077
 
-readonly SCRIPT_VERSION="1.4.3"
+readonly SCRIPT_VERSION="1.4.4-tg.5+local1"
 readonly SCRIPT_NAME="端口流量狗"
 readonly SCRIPT_PATH="$(realpath "$0")"
+readonly TELEGRAM_CONTROL="$(dirname "$SCRIPT_PATH")/notifications/telegram-control.sh"
 readonly CONFIG_DIR="/etc/port-traffic-dog"
 readonly CONFIG_FILE="$CONFIG_DIR/config.json"
 readonly LOG_FILE="$CONFIG_DIR/logs/traffic.log"
@@ -64,6 +66,7 @@ install_missing_tools() {
             "jq") $pkg_cmd install -y jq ;;
             "awk") $pkg_cmd install -y gawk ;;
             "bc") $pkg_cmd install -y bc ;;
+            "flock") $pkg_cmd install -y util-linux ;;
             "cron")
                 $pkg_cmd install -y cron
                 systemctl enable cron 2>/dev/null || true
@@ -79,7 +82,7 @@ install_missing_tools() {
 check_dependencies() {
     local silent_mode=${1:-false}
     local missing_tools=()
-    local required_tools=("nft" "tc" "ss" "jq" "awk" "bc" "unzip" "cron")
+    local required_tools=("nft" "tc" "ss" "jq" "awk" "bc" "unzip" "cron" "curl" "flock" "python3")
 
     for tool in "${required_tools[@]}"; do
         if ! command -v "$tool" >/dev/null 2>&1; then
@@ -120,10 +123,6 @@ setup_script_permissions() {
     if [ -f "$SCRIPT_PATH" ]; then
         chmod +x "$SCRIPT_PATH" 2>/dev/null || true
     fi
-
-    if [ -f "/usr/local/bin/port-traffic-dog.sh" ]; then
-        chmod +x "/usr/local/bin/port-traffic-dog.sh" 2>/dev/null || true
-    fi
 }
 
 setup_cron_environment() {
@@ -146,6 +145,7 @@ check_root() {
 
 init_config() {
     mkdir -p "$CONFIG_DIR" "$(dirname "$LOG_FILE")"
+    chmod 700 "$CONFIG_DIR"
 
     download_notification_modules >/dev/null 2>&1 || true
 
@@ -289,16 +289,21 @@ get_beijing_time() {
     TZ='Asia/Shanghai' date "$@"
 }
 
+# jq 失败时不能把空临时文件 mv 成配置：调用点在 if / || 里时 set -e 被抑制，必须显式检查返回码
 update_config() {
-    if [ "$1" = "--arg" ] || [ "$1" = "--argjson" ]; then
-        local jq_args=("$@")
-        local jq_expression="${jq_args[${#jq_args[@]}-1]}"
-        unset "jq_args[$(( ${#jq_args[@]} - 1 ))]"
-        jq "${jq_args[@]}" "$jq_expression" "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
-    else
-        jq "$1" "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
-    fi
-    mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+    (
+        local tmp_file
+        exec 7>"${CONFIG_FILE}.lock" || return 1
+        flock -x 7 || return 1
+        tmp_file=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX") || return 1
+
+        if jq -e "$@" "$CONFIG_FILE" > "$tmp_file" && [ -s "$tmp_file" ] &&
+           mv -fT -- "$tmp_file" "$CONFIG_FILE"; then
+            return 0
+        fi
+        rm -f -- "$tmp_file"
+        return 1
+    )
 }
 
 get_port_display_name() {
@@ -505,7 +510,12 @@ get_nftables_counter_data() {
     echo "$input_bytes $output_bytes"
 }
 
-save_traffic_data() {
+save_traffic_data() (
+    # 与迁移串行写入，避免旧菜单退出时把换端口前的缓存写回备份。
+    exec 6>"$CONFIG_DIR/.traffic.lock" || return 1
+    flock 6 || return 1
+    NFT_TABLE_CACHE=''
+    get_nft_table_dump || return 1
     local temp_file=$(mktemp)
     local active_ports=($(get_active_ports 2>/dev/null || true))
 
@@ -536,7 +546,7 @@ save_traffic_data() {
     done
 
     mv "$temp_file" "$TRAFFIC_DATA_FILE"
-}
+)
 
 setup_exit_hooks() {
     trap 'save_traffic_data_on_exit' EXIT
@@ -691,6 +701,10 @@ calculate_total_traffic() {
     esac
 }
 
+node_paused() {
+    [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && compgen -G "/etc/sing-box/.traffic-dog-paused/*-$1.json" >/dev/null
+}
+
 get_port_status_label() {
     local port=$1
     local port_config=$(jq -r ".ports.\"$port\"" "$CONFIG_FILE" 2>/dev/null)
@@ -724,6 +738,7 @@ get_port_status_label() {
     fi
 
     local status_tags=()
+    if node_paused "$port"; then status_tags+=("[节点已暂停]"); fi
 
     if [ -n "$remark" ] && [ "$remark" != "null" ] && [ "$remark" != "" ]; then
         status_tags+=("[备注:$remark]")
@@ -1077,7 +1092,7 @@ normalize_unit_key() {
     local sorted
     sorted=$(printf '%s\n' "${clean[@]}" | awk -F'-' '
         { if (NF==2) k=$1; else k=$0; print k"\t"$0 }
-    ' | sort -n -k1,1 | cut -f2- | paste -sd,)
+    ' | sort -n -k1,1 | cut -f2- | paste -sd, -)
     echo "$sorted"
 }
 
@@ -1247,7 +1262,7 @@ get_rule_id() {
 migrate_ports_schema() {
     [ -f "$CONFIG_FILE" ] || return 0
     local need
-    need=$(jq -r '[.ports | to_entries[] | select((.value.counter_key // null) == null)] | length' "$CONFIG_FILE" 2>/dev/null || echo 0)
+    need=$(jq -r '[.ports | to_entries[] | select((.value.counter_key // null) == null or .value.rule_id == null)] | length' "$CONFIG_FILE" 2>/dev/null || echo 0)
     [ "$need" -eq 0 ] && return 0
 
     # 清洗 CRLF 换行符，避免污染 jq 参数与字符串匹配
@@ -1261,19 +1276,18 @@ migrate_ports_schema() {
         ck=$(derive_counter_key "$k")
         rid=$(derive_rule_id "$k")
         update_config --arg k "$k" --arg ck "$ck" --argjson rid "$rid" \
-            '.ports[$k].counter_key = $ck | .ports[$k].rule_id = $rid'
+            '.ports[$k].counter_key //= $ck | .ports[$k].rule_id //= $rid'
     done
     log_notification "配置已迁移到监控单元结构（counter_key + rule_id）"
 }
 
-# 通知结构迁移：补齐 api_host，重命名 webhook，清理 email
+# 补齐 api_host 并迁移 webhook。保留旧版邮件配置，避免升级丢失凭据或收件人。
 migrate_notifications_schema() {
     [ -f "$CONFIG_FILE" ] || return 0
     local need_migrate
     need_migrate=$(jq -r '
         ([.notifications.telegram.api_host // empty] | length == 0) or
-        (.notifications.wecom // null) != null or
-        (.notifications.email // null) != null
+        (.notifications.wecom // null) != null
     ' "$CONFIG_FILE" 2>/dev/null || echo "true")
     [ "$need_migrate" = "false" ] && return 0
 
@@ -1283,7 +1297,6 @@ migrate_notifications_schema() {
         | .notifications.webhook = (.notifications.wecom // .notifications.webhook // {})
         | .notifications.webhook.platform = (.notifications.webhook.platform // "wecom")
         | del(.notifications.wecom)
-        | del(.notifications.email)
     '
     log_notification "通知配置已迁移（telegram 加 api_host，wecom 重命名为 webhook）"
 
@@ -1490,10 +1503,10 @@ show_main_menu() {
     echo -e "${BLUE}1.${NC} 添加/删除端口监控     ${BLUE}2.${NC} 端口限制设置管理"
     echo -e "${BLUE}3.${NC} 流量重置管理          ${BLUE}4.${NC} 一键导出/导入配置"
     echo -e "${BLUE}5.${NC} 安装依赖(更新)脚本    ${BLUE}6.${NC} 卸载脚本"
-    echo -e "${BLUE}7.${NC} 通知管理"
+    echo -e "${BLUE}7.${NC} 通知管理              ${BLUE}8.${NC} sing-box 节点管理"
     echo -e "${BLUE}0.${NC} 退出"
     echo
-    read -p "请选择操作 [0-7]: " choice
+    read -p "请选择操作 [0-8]: " choice
 
     case $choice in
         1) manage_port_monitoring ;;
@@ -1503,8 +1516,13 @@ show_main_menu() {
         5) install_update_script ;;
         6) uninstall_script ;;
         7) manage_notifications ;;
+        8)
+            python3 -I -B "${SCRIPT_PATH%/*}/notifications/singbox_node.py" --menu || read -r -p "按回车键返回..."
+            NFT_TABLE_CACHE=""
+            show_main_menu ;;
+
         0) exit 0 ;;
-        *) echo -e "${RED}无效选择，请输入0-7${NC}"; sleep 1; show_main_menu ;;
+        *) echo -e "${RED}无效选择，请输入0-8${NC}"; sleep 1; show_main_menu ;;
     esac
 }
 
@@ -1522,6 +1540,28 @@ manage_port_monitoring() {
         0) show_main_menu ;;
         *) echo -e "${RED}无效选择${NC}"; sleep 1; manage_port_monitoring ;;
     esac
+}
+
+# 本地菜单与 Telegram 共用配置结构。锁内再次检查 key，避免覆盖已有监控。
+create_port_config() {
+    local port=$1 mode=$2 quota=${3:-0} remark=${4:-} ck rid
+    ck=$(derive_counter_key "$port") || return 1
+    rid=$(derive_rule_id "$port") || return 1
+    # 换端口保留内核计数器。原端口再次被使用时必须分配独立的对象名。
+    if [[ $port =~ ^[0-9]+$ ]] && jq -e --arg ck "$ck" 'any(.ports[]; .counter_key==$ck)' "$CONFIG_FILE" >/dev/null; then
+        ck="m${port}_$(date +%s)_${RANDOM}"
+    fi
+    update_config --arg k "$port" --arg mode "$mode" --arg q "$quota" --arg remark "$remark" \
+        --arg name "$(get_port_display_name "$port")" --arg ck "$ck" --argjson rid "$rid" \
+        --arg now "$(get_beijing_time -Iseconds)" '
+        select(.ports[$k] == null and all(.ports[]; .counter_key != $ck and .rule_id != $rid)) |
+        .ports[$k] = {
+            enabled: true, name: $name, remark: $remark, billing_mode: $mode,
+            bandwidth_limit: {enabled: false, rate: "unlimited"},
+            quota: (if $q == "0" then {enabled: true, monthly_limit: "unlimited"}
+                    else {enabled: true, monthly_limit: $q, reset_day: 1} end),
+            counter_key: $ck, rule_id: $rid, created_at: $now
+        }'
 }
 
 add_port_monitoring() {
@@ -1658,7 +1698,7 @@ add_port_monitoring() {
     echo -e "${BLUE}=== 规则备注配置 ===${NC}"
     echo "请输入当前规则备注(可选，直接回车跳过):"
     echo "(多端口排序分别备注使用逗号,分隔)(只输入一个值，应用到所有端口):"
-    read -p "备注: " remark_input
+    read -r -p "备注: " remark_input
 
     local REMARKS=()
     if [ -n "$remark_input" ]; then
@@ -1682,52 +1722,14 @@ add_port_monitoring() {
             remark=$(echo "${REMARKS[$i]}" | tr -d ' ')
         fi
 
-        local quota_enabled="true"
-        local monthly_limit="unlimited"
-
-        if [ "$quota" != "0" ] && [ -n "$quota" ]; then
-            monthly_limit="$quota"
-        fi
-
-        local quota_config
-        if [ "$monthly_limit" != "unlimited" ]; then
-            quota_config="{
-                \"enabled\": $quota_enabled,
-                \"monthly_limit\": \"$monthly_limit\",
-                \"reset_day\": 1
-            }"
-        else
-            quota_config="{
-                \"enabled\": $quota_enabled,
-                \"monthly_limit\": \"$monthly_limit\"
-            }"
-        fi
-
         local display_name=$(get_port_display_name "$port")
-
-        local ck rid
-        ck=$(derive_counter_key "$port")
-        rid=$(derive_rule_id "$port")
-
-        local port_config="{
-            \"name\": \"$display_name\",
-            \"enabled\": true,
-            \"billing_mode\": \"$billing_mode\",
-            \"bandwidth_limit\": {
-                \"enabled\": false,
-                \"rate\": \"unlimited\"
-            },
-            \"quota\": $quota_config,
-            \"remark\": \"$remark\",
-            \"counter_key\": \"$ck\",
-            \"rule_id\": $rid,
-            \"created_at\": \"$(get_beijing_time -Iseconds)\"
-        }"
-
-        update_config ".ports.\"$port\" = $port_config"
+        if ! create_port_config "$port" "$billing_mode" "$quota" "$remark"; then
+            echo -e "${RED}✗ $display_name 监控配置保存失败，已跳过该端口；请检查配置文件 JSON 格式和写入权限${NC}"
+            continue
+        fi
         add_nftables_rules "$port"
 
-        if [ "$monthly_limit" != "unlimited" ]; then
+        if [ "${quota:-0}" != "0" ]; then
             apply_nftables_quota "$port" "$quota"
         fi
 
@@ -1741,6 +1743,19 @@ add_port_monitoring() {
 
     sleep 2
     manage_port_monitoring
+}
+
+# 与删除监控同一次提交撤销只读授权，重新添加同号端口不继承旧用户。
+delete_port_config() {
+    update_config --arg k "$1" '
+        del(.ports[$k]) |
+        if .notifications.telegram.control.viewers then
+            .notifications.telegram.control.viewers |= with_entries(
+                if (.value.ports | index($k)) != null then
+                    .value.ports -= [$k] | .value.editable = ((.value.editable // []) - [$k]) |
+                    del(.value.panel) | select(.value.ports | length > 0)
+                else . end)
+        else . end'
 }
 
 remove_port_monitoring() {
@@ -1798,7 +1813,7 @@ remove_port_monitoring() {
             remove_nftables_quota "$port"
             remove_expiry_block "$port"
             remove_tc_limit "$port"
-            update_config "del(.ports.\"$port\")"
+            delete_port_config "$port"
 
             local history_file="$CONFIG_DIR/reset_history.log"
             if [ -f "$history_file" ]; then
@@ -1924,7 +1939,6 @@ remove_port_rules_by_pattern() {
     local counter_key=$(get_counter_key "$port")
     local search_pattern="port_${counter_key}_"
 
-    local deleted_count=0
     local handles=()
     mapfile -t handles < <(nft -a list table $family $table_name 2>/dev/null | \
         grep -E "counter name \"$search_pattern" | \
@@ -1934,14 +1948,9 @@ remove_port_rules_by_pattern() {
     for handle in "${handles[@]}"; do
         for chain in input output forward; do
             if nft delete rule $family $table_name $chain handle $handle 2>/dev/null; then
-                deleted_count=$((deleted_count + 1))
                 break
             fi
         done
-
-        if [ $deleted_count -ge 150 ]; then
-            break
-        fi
     done
 }
 
@@ -2056,6 +2065,22 @@ set_port_bandwidth_limit() {
     manage_traffic_limits
 }
 
+change_port_quota() {
+    local port=$1 quota=$2
+    validate_quota "$quota" || return 1
+    update_config --arg k "$port" --arg q "$quota" '
+        select(.ports[$k] != null) | .ports[$k].quota |= (
+            .enabled = true |
+            if $q == "0" then .monthly_limit = "unlimited" | del(.reset_day)
+            else (if (.monthly_limit // "unlimited") == "unlimited" then .reset_day = 1 else . end)
+                 | .monthly_limit = $q end)' || return 1
+    remove_nftables_quota "$port" || return 1
+    if [ "$quota" != 0 ]; then
+        apply_nftables_quota "$port" "$quota" || return 1
+    fi
+    setup_port_auto_reset_cron "$port"
+}
+
 set_port_quota_limit() {
     echo -e "${BLUE}=== 设置端口流量配额 ===${NC}"
     echo
@@ -2132,32 +2157,11 @@ set_port_quota_limit() {
         local port="${ports_to_quota[$i]}"
         local quota=$(echo "${QUOTAS[$i]}" | tr -d ' ')
 
-        if [ "$quota" = "0" ] || [ -z "$quota" ]; then
-            remove_nftables_quota "$port"
-            jq ".ports.\"$port\".quota.enabled = true |
-                .ports.\"$port\".quota.monthly_limit = \"unlimited\" |
-                del(.ports.\"$port\".quota.reset_day)" "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
-            remove_port_auto_reset_cron "$port"
-            echo -e "${GREEN}$(get_port_display_name "$port") 流量配额设置为无限制${NC}"
-            success_count=$((success_count + 1))
+        if ! change_port_quota "$port" "${quota:-0}"; then
+            echo -e "${RED}端口 $port 配额更新失败，请检查配置、nftables 和 cron${NC}"
             continue
         fi
-
-        remove_nftables_quota "$port"
-        apply_nftables_quota "$port" "$quota"
-
-        local current_monthly_limit=$(jq -r ".ports.\"$port\".quota.monthly_limit // \"unlimited\"" "$CONFIG_FILE")
-        
-        if [ "$current_monthly_limit" = "unlimited" ]; then
-            update_config ".ports.\"$port\".quota.enabled = true |
-                .ports.\"$port\".quota.monthly_limit = \"$quota\" |
-                .ports.\"$port\".quota.reset_day = 1"
-        else
-            update_config ".ports.\"$port\".quota.enabled = true |
-                .ports.\"$port\".quota.monthly_limit = \"$quota\""
-        fi
-        
-        setup_port_auto_reset_cron "$port"
+        [ "${quota:-0}" = 0 ] && quota="无限制"
         echo -e "${GREEN}$(get_port_display_name "$port") 流量配额设置成功: $quota${NC}"
         success_count=$((success_count + 1))
     done
@@ -2260,9 +2264,7 @@ change_port_billing_mode() {
     
     remove_nftables_rules "$target_port"
     
-    local tmp_file=$(mktemp)
-    jq ".ports.\"$target_port\".billing_mode = \"$new_mode\"" "$CONFIG_FILE" > "$tmp_file"
-    mv "$tmp_file" "$CONFIG_FILE"
+    update_config --arg k "$target_port" --arg mode "$new_mode" 'select(.ports[$k]) | .ports[$k].billing_mode = $mode'
     
     restore_counter_value "$target_port" "$saved_input" "$saved_output"
     
@@ -2345,7 +2347,6 @@ remove_nftables_quota() {
     local counter_key=$(get_counter_key "$port")
     local quota_name=$(get_quota_name "$counter_key")
 
-    local deleted_count=0
     local handles=()
     mapfile -t handles < <(nft -a list table $family $table_name 2>/dev/null | \
         grep "quota name \"$quota_name\"" | \
@@ -2355,20 +2356,13 @@ remove_nftables_quota() {
     for handle in "${handles[@]}"; do
         for chain in input output forward; do
             if nft delete rule $family $table_name $chain handle $handle 2>/dev/null; then
-                deleted_count=$((deleted_count + 1))
                 break
             fi
         done
-
-        if [ $deleted_count -ge 150 ]; then
-            break
-        fi
     done
 
     nft delete quota $family $table_name "$quota_name" 2>/dev/null || true
 }
-
-# 排除回环/ifb/容器虚拟网桥/隧道网卡
 
 validate_expiry_date() {
     local input="$1"
@@ -2621,7 +2615,6 @@ apply_vps_tc_limit() {
     done
     [ $ok_count -eq 0 ] && return 1
 
-    # 整机入向限速建立 ifb0 链路
     if ! ip link show ifb0 >/dev/null 2>&1; then
         modprobe ifb numifbs=1 2>/dev/null || true
         ip link add ifb0 type ifb 2>/dev/null || true
@@ -2739,7 +2732,7 @@ apply_tc_limit() {
     done
     [ $ok_count -eq 0 ] && return 1
 
-    apply_ingress_shaping "$port" "$total_limit"
+    apply_ingress_shaping "$port" "$total_limit" || return 1
     return 0
 }
 
@@ -2816,7 +2809,6 @@ remove_egress_filters() {
     done
 }
 
-# 检测内核 CAKE 支持（模块或内建）
 check_cake_support() {
     if modprobe sch_cake 2>/dev/null; then
         return 0
@@ -3008,7 +3000,6 @@ remove_tc_limit() {
 
     remove_ingress_shaping "$port"
 
-    # 无限速类时还原各网卡 htb 根
     for dev in $(list_shaping_interfaces); do
         remaining=$((remaining + $(tc class show dev $dev 2>/dev/null | grep -c "parent 1:1" || true)))
     done
@@ -3098,7 +3089,7 @@ set_reset_day() {
         fi
 
         if [ "$reset_day" = "0" ]; then
-            jq "del(.ports.\"$port\".quota.reset_day)" "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+            update_config --arg k "$port" 'del(.ports[$k].quota.reset_day)'
             remove_port_auto_reset_cron "$port"
             echo -e "${GREEN}$(get_port_display_name "$port") 已取消自动重置${NC}"
         else
@@ -3214,8 +3205,8 @@ auto_reset_port() {
     local billing_mode=$(jq -r ".ports.\"$port\".billing_mode // \"double\"" "$CONFIG_FILE")
     local total_bytes=$(calculate_total_traffic "$input_bytes" "$output_bytes" "$billing_mode")
 
-    reset_port_nftables_counters "$port"
-    record_reset_history "$port" "$total_bytes"
+    reset_port_nftables_counters "$port" || return 1
+    record_reset_history "$port" "$total_bytes" || return 1
 
     local port_label=$(get_port_display_name "$port")
 
@@ -3245,9 +3236,13 @@ reset_port_nftables_counters() {
     local out_name=$(get_counter_name "$counter_key" out)
     local quota_name=$(get_quota_name "$counter_key")
 
-    nft reset counter $family $table_name "$in_name" >/dev/null 2>&1 || true
-    nft reset counter $family $table_name "$out_name" >/dev/null 2>&1 || true
-    nft reset quota $family $table_name "$quota_name" >/dev/null 2>&1 || true
+    if jq -e --arg k "$port" '(.ports[$k].billing_mode // "double") == "double"' "$CONFIG_FILE" >/dev/null; then
+        nft reset counter "$family" "$table_name" "$in_name" >/dev/null 2>&1 || return 1
+    fi
+    nft reset counter "$family" "$table_name" "$out_name" >/dev/null 2>&1 || return 1
+    if jq -e --arg k "$port" '(.ports[$k].quota.monthly_limit // "unlimited") != "unlimited"' "$CONFIG_FILE" >/dev/null; then
+        nft reset quota "$family" "$table_name" "$quota_name" >/dev/null 2>&1 || return 1
+    fi
 }
 
 record_reset_history() {
@@ -3445,6 +3440,7 @@ import_config() {
 
     echo
     echo "开始导入配置..."
+    disable_telegram_control
 
     echo "正在停止当前端口监控..."
     local current_ports=($(get_active_ports 2>/dev/null || true))
@@ -3458,6 +3454,9 @@ import_config() {
     rm -rf "$CONFIG_DIR" 2>/dev/null || true
     mkdir -p "$(dirname "$CONFIG_DIR")"
     cp -r "$extracted_config" "$CONFIG_DIR"
+    chmod 700 "$CONFIG_DIR"
+    # 不从备份继承远程管理授权。
+    update_config 'del(.notifications.telegram.control)'
 
     
     echo "正在重新应用监控规则..."
@@ -3513,23 +3512,35 @@ import_config() {
     manage_configuration
 }
 
+# 先写临时文件再原子替换：curl -o 会直接截断目标，下载中断时半截文件会覆盖原文件
 download_with_sources() {
-    local url=$1
-    local output_file=$2
+    local url="$1" target="$2"
+    local tmp_dir tmp
+    tmp_dir=$(mktemp -d "${target}.download.XXXXXX") || return 1
+    tmp="$tmp_dir/file"
 
-    if curl -sL --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT "$url" -o "$output_file" 2>/dev/null; then
-        if [ -s "$output_file" ]; then
-            echo -e "${GREEN}下载成功${NC}"
-            return 0
-        fi
+    if curl -fsSL --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT "$url" -o "$tmp" 2>/dev/null && [ -s "$tmp" ] &&
+       mv -fT -- "$tmp" "$target"; then
+        rmdir "$tmp_dir"
+        echo -e "${GREEN}下载成功${NC}"
+        return 0
     fi
 
+    rm -f -- "$tmp"
+    rmdir "$tmp_dir"
     echo -e "${RED}下载失败${NC}"
     return 1
 }
 
 download_notification_modules() {
     local notifications_dir="$CONFIG_DIR/notifications"
+    local bundled="$(dirname "$SCRIPT_PATH")/notifications"
+    if [ -f "$bundled/telegram.sh" ] && [ -f "$bundled/webhook.sh" ]; then
+        mkdir -p "$notifications_dir" || return 1
+        [ "$bundled" -ef "$notifications_dir" ] && return 0
+        install -m 700 "$bundled/telegram.sh" "$bundled/webhook.sh" "$notifications_dir/"
+        return $?
+    fi
     local temp_dir=$(mktemp -d)
     local repo_url="https://github.com/zywe03/realm-xwPF/archive/refs/heads/main.zip"
 
@@ -3547,11 +3558,19 @@ download_notification_modules() {
 }
 
 install_update_script() {
+    echo "托管安装已禁用自动更新及卸载"; return 1
     echo -e "${BLUE}安装依赖(更新)脚本${NC}"
     echo "────────────────────────────────────────────────────────"
 
     echo -e "${YELLOW}正在检查系统依赖...${NC}"
     check_dependencies true
+
+    if [ -f "$TELEGRAM_CONTROL" ]; then
+        echo "当前为 Telegram 双向管理版，已跳过上游覆盖。请使用同一版本的主脚本和 notifications/ 目录更新。"
+        read -p "按回车键返回..."
+        show_main_menu
+        return
+    fi
 
     echo -e "${YELLOW}正在检查脚本更新...${NC}"
     local remote_ver=$(curl -sL --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT \
@@ -3630,6 +3649,7 @@ EOF
 }
 
 uninstall_script() {
+    echo "托管安装已禁用自动更新及卸载"; return 1
     echo -e "${BLUE}卸载脚本${NC}"
     echo "────────────────────────────────────────────────────────"
 
@@ -3647,6 +3667,7 @@ uninstall_script() {
 
     if [[ "$confirm" =~ ^[Yy]$ ]]; then
         echo -e "${YELLOW}正在卸载...${NC}"
+        disable_telegram_control
 
         local active_ports=($(get_active_ports 2>/dev/null || true))
         for port in "${active_ports[@]}"; do
@@ -3678,24 +3699,46 @@ uninstall_script() {
     fi
 }
 
+disable_telegram_control() {
+    local tmp
+    update_config 'del(.notifications.telegram.control)' || return 1
+    # 等待正在执行的管理操作结束后再卸载、导入或更换机器人。
+    flock -w 60 "$CONFIG_DIR/.telegram.lock" true || return 1
+    tmp=$(mktemp) || return 1
+    crontab -l 2>/dev/null | awk '!/# 端口流量狗Telegram管理/' > "$tmp" || { rm -f "$tmp"; return 1; }
+    crontab "$tmp" || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
+}
+
 manage_notifications() {
     echo -e "${BLUE}=== 通知管理 ===${NC}"
     echo "1. Telegram机器人通知"
     echo "2. Webhook通知 (企业微信/飞书/钉钉)"
+    echo "3. Telegram 双向端口管理"
     echo "0. 返回主菜单"
     echo
-    read -p "请选择操作 [0-2]: " choice
+    read -p "请选择操作 [0-3]: " choice
 
     case $choice in
         1) manage_telegram_notifications ;;
         2) manage_webhook_notifications ;;
+        3)
+            if [ -f "$TELEGRAM_CONTROL" ]; then
+                source "$TELEGRAM_CONTROL"
+                tg_configure_control || echo "管理配置失败，请检查通知日志及 crontab。"
+            else
+                echo "缺少 $TELEGRAM_CONTROL，请一起部署 notifications/ 目录。"
+            fi
+            read -r -p "按回车键返回..."
+            manage_notifications
+            ;;
         0) show_main_menu ;;
         *) echo -e "${RED}无效选择${NC}"; sleep 1; manage_notifications ;;
     esac
 }
 
 manage_telegram_notifications() {
-    local telegram_script="$CONFIG_DIR/notifications/telegram.sh"
+    local telegram_script="${SCRIPT_PATH%/*}/notifications/telegram.sh"
 
     if [ -f "$telegram_script" ]; then
         export_notification_functions
@@ -3711,7 +3754,7 @@ manage_telegram_notifications() {
 }
 
 manage_webhook_notifications() {
-    local webhook_script="$CONFIG_DIR/notifications/webhook.sh"
+    local webhook_script="${SCRIPT_PATH%/*}/notifications/webhook.sh"
 
     if [ -f "$webhook_script" ]; then
         export_notification_functions
@@ -3730,7 +3773,7 @@ setup_telegram_notification_cron() {
     local script_path="$SCRIPT_PATH"
     local temp_cron=$(mktemp)
 
-    crontab -l 2>/dev/null | grep -v "# 端口流量狗Telegram通知" > "$temp_cron" || true
+    crontab -l 2>/dev/null | awk '!/# 端口流量狗Telegram通知/' > "$temp_cron" || { rm -f "$temp_cron"; return 1; }
 
     local telegram_enabled=$(jq -r '.notifications.telegram.status_notifications.enabled // false' "$CONFIG_FILE")
     if [ "$telegram_enabled" = "true" ]; then
@@ -3747,7 +3790,7 @@ setup_telegram_notification_cron() {
         esac
     fi
 
-    crontab "$temp_cron"
+    crontab "$temp_cron" || { rm -f "$temp_cron"; return 1; }
     rm -f "$temp_cron"
 }
 
@@ -3829,7 +3872,7 @@ setup_port_auto_reset_cron() {
     local script_path="$SCRIPT_PATH"
     local temp_cron=$(mktemp)
 
-    crontab -l 2>/dev/null | grep -v "端口流量狗自动重置端口$port" | grep -v "port-traffic-dog.*--reset-port $port" > "$temp_cron" || true
+    filter_reset_cron "$port" > "$temp_cron" || { rm -f "$temp_cron"; return 1; }
 
     local quota_enabled=$(jq -r ".ports.\"$port\".quota.enabled // true" "$CONFIG_FILE")
     local monthly_limit=$(jq -r ".ports.\"$port\".quota.monthly_limit // \"unlimited\"" "$CONFIG_FILE")
@@ -3837,20 +3880,28 @@ setup_port_auto_reset_cron() {
     
     if [ "$quota_enabled" = "true" ] && [ "$monthly_limit" != "unlimited" ] && [ "$reset_day_raw" != "null" ]; then
         local reset_day="${reset_day_raw:-1}"
-        echo "5 0 $reset_day * * $script_path --reset-port $port >/dev/null 2>&1  # 端口流量狗自动重置端口$port" >> "$temp_cron"
+        local dom=$reset_day
+        if (( reset_day > 28 )); then dom=28-31; fi
+        echo "5 0 $dom * * $script_path --reset-port $port scheduled >/dev/null 2>&1  # 端口流量狗自动重置端口$port" >> "$temp_cron"
     fi
 
-    crontab "$temp_cron"
+    crontab "$temp_cron" || { rm -f "$temp_cron"; return 1; }
     rm -f "$temp_cron"
+}
+
+# 精确匹配监控项；例如调整 80 不能移除 8080 或 80,443 的任务。
+filter_reset_cron() {
+    crontab -l 2>/dev/null | awk -v port="$1" '
+        $0 !~ ("端口流量狗自动重置端口" port "([[:space:]]|$)|port-traffic-dog.*--reset-port " port "([[:space:]]|$)")'
 }
 
 remove_port_auto_reset_cron() {
     local port="$1"
     local temp_cron=$(mktemp)
 
-    crontab -l 2>/dev/null | grep -v "端口流量狗自动重置端口$port" | grep -v "port-traffic-dog.*--reset-port $port" > "$temp_cron" || true
+    filter_reset_cron "$port" > "$temp_cron" || { rm -f "$temp_cron"; return 1; }
 
-    crontab "$temp_cron"
+    crontab "$temp_cron" || { rm -f "$temp_cron"; return 1; }
     rm -f "$temp_cron"
 }
 
@@ -3869,9 +3920,9 @@ format_status_message() {
 $(format_vps_traffic_line "plain")
 状态: 监控中 | 监控项: ${port_count}个 | 端口总流量: ${daily_total}
 ────────────────────────────────────────
-<pre>$(format_port_list "message")</pre>
+<pre>$(format_port_list "message" | jq -Rs -r '@html')</pre>
 ────────────────────────────────────────
-🔗 服务器: <i>${server_name}</i>"
+🔗 服务器: <i>$(printf '%s' "$server_name" | jq -Rs -r '@html')</i>"
 
     echo "$message"
 }
@@ -3939,7 +3990,7 @@ send_status_notification() {
     local success_count=0
     local total_count=0
 
-    local telegram_script="$CONFIG_DIR/notifications/telegram.sh"
+    local telegram_script="${SCRIPT_PATH%/*}/notifications/telegram.sh"
     if [ -f "$telegram_script" ]; then
         source "$telegram_script"
         total_count=$((total_count + 1))
@@ -3948,7 +3999,7 @@ send_status_notification() {
         fi
     fi
 
-    local webhook_script="$CONFIG_DIR/notifications/webhook.sh"
+    local webhook_script="${SCRIPT_PATH%/*}/notifications/webhook.sh"
     if [ -f "$webhook_script" ]; then
         source "$webhook_script"
         total_count=$((total_count + 1))
@@ -3982,20 +4033,24 @@ ensure_monitoring_state() {
 
 main() {
     check_root
-
+    local helper="${SCRIPT_PATH%/*}/notifications/maintenance.py"
     if [ $# -gt 0 ]; then
         case $1 in
             --collect-vps-traffic)
                 collect_vps_traffic
                 exit 0
                 ;;
+            --send-email-status) exec python3 -B "$helper" status ;;
+            --mail-warning) exec python3 -B "$helper" warning ;;
+            --snapshot) exec python3 -B "$helper" snapshot ;;
             --restore-monitoring)
-                ensure_monitoring_state
-                collect_vps_traffic
+                python3 -B "$helper" restore
                 exit 0
                 ;;
             --check-expiry)
-                ensure_monitoring_state
+                python3 -B "$helper" restore
+                exec 9>"$CONFIG_DIR/.restore.lock"
+                flock 9
                 check_all_expiry
                 exit 0
                 ;;
@@ -4004,17 +4059,42 @@ main() {
                     echo -e "${RED}错误：--reset-port 需要指定端口号${NC}"
                     exit 1
                 fi
-                ensure_monitoring_state
+                python3 -B "$helper" restore
                 collect_vps_traffic
+                exec 9>"$CONFIG_DIR/.restore.lock"
+                flock 9
+                jq -e --arg key "$2" '.ports[$key]' "$CONFIG_FILE" >/dev/null || exit 1
+                NFT_TABLE_CACHE=''
+                if [[ ${3:-} == scheduled ]]; then
+                    python3 -B "$helper" due "$2" || { local rc=$?; [[ $rc == 1 ]] && exit 0; exit "$rc"; }
+                fi
                 auto_reset_port "$2"
-                save_traffic_data
+                exec 9>&-
+                python3 -B "$helper" snapshot
+                exit 0
+                ;;
+            --node-tc)
+                # 供 sing-box 换端口事务调用；仅操作配置中存在且已启用限速的单端口。
+                [[ ${3:-} =~ ^[1-9][0-9]{0,4}$ ]] || exit 1
+                local rate
+                rate=$(jq -er --arg k "$3" '.ports[$k].bandwidth_limit | select(.enabled==true) | .rate' "$CONFIG_FILE") || exit 1
+                validate_bandwidth "$rate" || exit 1
+                case $2 in
+                    remove) remove_tc_limit "$3" ;;
+                    apply) apply_tc_limit "$3" "$(convert_bandwidth_to_tc "$rate")" ;;
+                    *) exit 1 ;;
+                esac
+                exit 0 ;;
+            --telegram-poll)
+                [ -f "$TELEGRAM_CONTROL" ] && [ -f "$CONFIG_FILE" ] || exit 1
+                source "$TELEGRAM_CONTROL"
+                tg_poll
                 exit 0
                 ;;
             --send-telegram-status)
-                local telegram_script="$CONFIG_DIR/notifications/telegram.sh"
-                ensure_monitoring_state
+                local telegram_script="${SCRIPT_PATH%/*}/notifications/telegram.sh"
+                python3 -B "$helper" restore
                 collect_vps_traffic
-                save_traffic_data
                 if [ -f "$telegram_script" ]; then
                     source "$telegram_script"
                     telegram_send_status_notification
@@ -4022,8 +4102,8 @@ main() {
                 exit 0
                 ;;
             --send-webhook-status)
-                local webhook_script="$CONFIG_DIR/notifications/webhook.sh"
-                ensure_monitoring_state
+                local webhook_script="${SCRIPT_PATH%/*}/notifications/webhook.sh"
+                python3 -B "$helper" restore
                 collect_vps_traffic
                 save_traffic_data
                 if [ -f "$webhook_script" ]; then
@@ -4033,7 +4113,7 @@ main() {
                 exit 0
                 ;;
             --send-status)
-                ensure_monitoring_state
+                python3 -B "$helper" restore
                 collect_vps_traffic
                 save_traffic_data
                 send_status_notification
@@ -4042,9 +4122,8 @@ main() {
         esac
     fi
 
-    check_dependencies
-    init_config
-    create_shortcut_command
+    # Managed installation: never bootstrap, overwrite cron or self-update on menu entry.
+    [ -s "$CONFIG_FILE" ] || exit 1
 
     if [ $# -gt 0 ]; then
         case $1 in
@@ -4075,6 +4154,7 @@ main() {
                 echo "  --uninstall               卸载脚本"
                 echo "  --send-status             发送所有启用的状态通知"
                 echo "  --send-telegram-status    发送Telegram状态通知"
+                echo "  --telegram-poll           轮询管理员私聊命令（cron 用）"
                 echo "  --send-webhook-status     发送Webhook状态通知"
                 echo "  --reset-port PORT         重置指定监控项流量（支持端口/端口段/端口组）"
                 echo "  --collect-vps-traffic     采集整机流量(整机流量监控用)"
