@@ -116,7 +116,7 @@ message() {
     tg_dispatch "$(jq -cn --arg text "$1" --argjson uid "${2:-123456}" '{message:{date:(now|floor),chat:{type:"private",id:$uid},from:{id:$uid,is_bot:false},text:$text}}')" "$((seq_id++))"
 }
 button() {
-    jq -er --arg label "$1" '.inline_keyboard[][] | select(.text|contains($label)) | .callback_data' "$sandbox/keyboard"
+    jq -er --arg caption "$1" '.inline_keyboard[][] | select(.text|contains($caption)) | .callback_data' "$sandbox/keyboard"
 }
 click_data() {
     local payload

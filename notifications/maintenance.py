@@ -30,7 +30,6 @@ def snapshot(c):
             name=f'port_{k}_{dr}';m=re.search(r'counter '+name+r'\s*\{[^}]*?bytes\s+(\d+)',dump.decode());check(m and f'counter name "{name}"'.encode() in dump);v[dr+'put']=int(m[1])
         if i['quota']['monthly_limit']!='unlimited':check(f'quota name "port_{k}_quota" drop'.encode() in dump)
         values[p]=v
-    check(values)
     atomic(D/'traffic_data.json',json.dumps(values).encode())
     atomic(D/'monitor.nft',dump)
     return values
@@ -65,6 +64,57 @@ def mail(c,mode,today,sender=None):
     check(not failed)
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args):return None
+def install_cron(c):
+    """仅替换流量狗管理的行。保留其他任务、环境变量和既有邮件推送时间。"""
+    result = subprocess.run(['crontab', '-l'], env={**os.environ, 'LC_ALL': 'C'},
+                            capture_output=True, timeout=15)
+    if result.returncode and not result.stderr.startswith(b'no crontab for '):
+        raise RuntimeError('crontab')
+    previous = result.stdout.decode()
+    lines = []
+    actions = r'(?:restore-monitoring|collect-vps-traffic|snapshot|check-expiry|telegram-poll|reset-port|send-(?:telegram|webhook)-status)'
+    schedule = r'^\s*(?:@\w+|(?:\S+\s+){4}\S+)\s+(?:(?:/bin/)?bash\s+)?'
+    script = r'(?:/usr/local/bin/dog|(?:/[^\s]+/)?port-traffic-dog\.sh)'
+    managed = re.compile(schedule + script + r'\s+--' + actions + r'(?=\s|$)')
+    mail_task = re.compile('(' + schedule + ')' + script + r'(?=\s+--(?:mail-warning|send-email-status|send-status)\b)')
+    for line in previous.splitlines():
+        if not line.lstrip().startswith('#'):
+            if managed.match(line) or '# 端口流量狗企业wx 通知' in line:
+                continue
+            line = mail_task.sub(r'\1/usr/local/bin/dog', line)
+        lines.append(line)
+
+    def task(when, args, label):
+        lines.append(f'{when} /usr/local/bin/dog --{args} >/dev/null 2>&1  # 端口流量狗{label}')
+
+    task('@reboot', 'restore-monitoring', '开机自恢复')
+    task('* * * * *', 'collect-vps-traffic', '整机流量采集')
+    task('*/5 * * * *', 'snapshot', '监控快照')
+    task('5 0 * * *', 'check-expiry', '截止日期检查')
+    notifications = c.get('notifications', {})
+    if notifications.get('telegram', {}).get('control', {}).get('enabled'):
+        task('* * * * *', 'telegram-poll', 'Telegram管理')
+    schedules = {'1m': '* *', '15m': '*/15 *', '30m': '*/30 *', '1h': '0 *',
+                 '2h': '0 */2', '6h': '0 */6', '12h': '0 */12', '24h': '0 0'}
+    for name in ('telegram', 'webhook'):
+        settings = notifications.get(name, {}).get('status_notifications', {})
+        if settings.get('enabled'):
+            task(schedules[settings.get('interval', '1h')] + ' * * *', f'send-{name}-status', name.title() + '通知')
+    for port, item in c['ports'].items():
+        quota = item.get('quota', {})
+        if quota.get('enabled') and quota.get('monthly_limit') != 'unlimited' and quota.get('reset_day'):
+            day = int(quota['reset_day'])
+            check(1 <= day <= 31 and re.fullmatch(r'[0-9]+(?:[,-][0-9]+)*', port))
+            dom = str(day) if day <= 28 else '28-31'
+            task(f'5 0 {dom} * *', f'reset-port {port} scheduled', '自动重置端口' + port)
+    updated = '\n'.join(lines) + '\n'
+    if previous != updated:
+        current = subprocess.run(['crontab', '-l'], env={**os.environ, 'LC_ALL': 'C'},
+                                 capture_output=True, timeout=15)
+        check((current.returncode, current.stdout, current.stderr) ==
+              (result.returncode, result.stdout, result.stderr))
+        run('crontab', '-', data=updated.encode())
+
 def main(mode):
     from zoneinfo import ZoneInfo
     os.umask(0o077);today=dt.datetime.now(ZoneInfo('Asia/Shanghai')).date()
@@ -73,7 +123,8 @@ def main(mode):
     with (D/'.restore.lock').open('a') as a,(D/'.traffic.lock').open('a') as b:
         for lock in (a,b):fcntl.flock(lock,fcntl.LOCK_EX)
         c=read()
-        if mode=='restore':restore(c)
+        if mode=='install-cron':install_cron(c)
+        elif mode=='restore':restore(c)
         elif mode=='snapshot':snapshot(c)
         elif mode in ('status','warning'):mail(c,mode,today)
         else:raise ValueError()

@@ -6,6 +6,16 @@
 
 > 🚀 **Network Forwarding Management Script** — Tracks every feature of the latest official Realm release, network link testing, Port Traffic Dog, stays true to a minimalist core, visual rule management for maximum efficiency, built entirely with shell scripts
 
+## Port Traffic Dog
+
+Run as root on a systemd host with Debian 11+ or Ubuntu 22.04+.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash
+```
+
+Run `dog` to open the menu and `dog update` to pull the latest code from this repository. The installer checks for 233boy and sing-box on amd64 and arm64. A new installation starts without inbound listeners. Use `bash -s -- --dog-only` in place of `bash` to skip these components.
+
 ## Script Interface Preview
 
 <details>
@@ -82,15 +92,8 @@ Completed: 2025-08-28 20:12:29 | Source: https://github.com/zywe03/realm-xwPF
 ### One-Click Install
 
 ```bash
-wget -qO- https://raw.githubusercontent.com/zywe03/realm-xwPF/main/xwPF.sh | sudo bash -s install
+wget -qO- https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/xwPF.sh | sudo bash -s install
 ```
-
-### Behind a Restricted Network? Use an Accelerated Mirror
-
-```bash
-wget -qO- https://v6.gh-proxy.org/https://raw.githubusercontent.com/zywe03/realm-xwPF/main/xwPF.sh | sudo bash -s install
-```
-If the mirror is down, retry a few times or switch to another proxy with built-in acceleration.
 
 ## Offline Installation (No Internet Access)
 
@@ -101,8 +104,8 @@ For servers with absolutely no network connectivity.
 
 **1. Download the following files on a machine that does have internet access**
 
-- **Main script**: [xwPF.sh](https://github.com/zywe03/realm-xwPF/raw/main/xwPF.sh)
-- **Module files** (all required): https://github.com/zywe03/realm-xwPF/tree/main/lib
+- **Main script**: [xwPF.sh](https://github.com/MavisTok/realm-xwPF-ZDY/raw/main/xwPF.sh)
+- **Module files** (all required): https://github.com/MavisTok/realm-xwPF-ZDY/tree/main/lib
 
 - **Realm binary** (pick the one matching your architecture):
 
@@ -351,17 +354,11 @@ Failover (downloaded when failover is enabled)
     ├── realm-health-check.service       # Health check service
     └── realm-health-check.timer         # Health check timer
 
-Port Traffic Dog (downloaded when selected)
-├── /usr/local/bin/port-traffic-dog.sh   # Port Traffic Dog script
-├── /usr/local/bin/dog                   # Quick-launch shortcut
-└── /etc/port-traffic-dog/
-    ├── config.json                      # Monitoring configuration
-    ├── traffic_data.json                # Traffic data backup
-    ├── vps_traffic.json                 # Whole-server traffic collection data
-    ├── notifications/                   # Notification modules
-    │   ├── telegram.sh                  # Telegram notification module
-    │   └── webhook.sh                   # Webhook notification module (WeCom / Feishu / DingTalk)
-    └── logs/                            # Log directory
+Port Traffic Dog
+├── /usr/local/bin/dog                   # Command
+├── /opt/port-traffic-dog/current/        # Active release
+├── /etc/port-traffic-dog/               # Settings and usage
+└── /etc/sing-box/                       # Optional node management
 
 Relay Network Link Test (downloaded when selected)
 └── /usr/local/bin/speedtest.sh          # Network link test script
@@ -372,20 +369,3 @@ Config Recognition Import (downloaded when selected)
 MPTCP (created when MPTCP is enabled)
 └── /etc/sysctl.d/90-enable-MPTCP.conf   # MPTCP sysctl config
 ```
-
-## 🤝 Support
-
-- **More Projects:** [https://github.com/zywe03](https://github.com/zywe03)
-- **Learn more:** [https://zywe.de](https://zywe.de)
-- **Bug Reports:** [GitHub Issues](https://github.com/zywe03/realm-xwPF/issues)
-- **Linux.do** [https://linux.do/](https://linux.do/)
-
----
-
-**⭐ If this project is useful to you, a Star would be much appreciated!**
-
-## 💖 If this helps you
-
-<img src="./zywe_赞赏码.jpg" alt="zywe sponsor QR" width="50%">
-
-[![Star History Chart](https://star-history.dera.page/svg?repos=zywe03/realm-xwPF&type=Date)](https://star-history.dera.page/#zywe03/realm-xwPF&Date)

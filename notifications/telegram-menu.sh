@@ -86,7 +86,7 @@ tg_ports_page() {
             quota|rate|expiry) route="ask $mode $port" ;;
             *) route="port $port" ;;
         esac
-        rows=$(jq -c --arg label "$label" --arg route "$route" '. + [[[$label,$route]]]' <<< "$rows") || return 1
+        rows=$(jq -c --arg caption "$label" --arg route "$route" '. + [[[$caption,$route]]]' <<< "$rows") || return 1
     done
     row=$(jq -cn --arg view "$view" --arg mode "$mode" --argjson p "$page" --argjson n "$pages" '
         def link($i): $view + " " + ($i|tostring) + " " + $mode;

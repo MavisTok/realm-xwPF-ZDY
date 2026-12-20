@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 
-readonly SCRIPT_VERSION="1.4.4-tg.5+local1"
+readonly SCRIPT_VERSION="1.5.0"
 readonly SCRIPT_NAME="端口流量狗"
 readonly SCRIPT_PATH="$(realpath "$0")"
 readonly TELEGRAM_CONTROL="$(dirname "$SCRIPT_PATH")/notifications/telegram-control.sh"
@@ -20,121 +20,14 @@ readonly YELLOW='\033[0;33m'
 readonly BLUE='\033[0;34m'
 readonly GREEN='\033[0;32m'
 readonly NC='\033[0m'
-readonly SHORT_CONNECT_TIMEOUT=5
-readonly SHORT_MAX_TIMEOUT=7
-readonly SCRIPT_URL="https://raw.githubusercontent.com/zywe03/realm-xwPF/main/port-traffic-dog.sh"
 readonly SHORTCUT_COMMAND="dog"
-
-detect_system() {
-    if [ -f /etc/lsb-release ] && grep -q "Ubuntu" /etc/lsb-release 2>/dev/null; then
-        echo "ubuntu"
-        return
-    fi
-
-    if [ -f /etc/debian_version ]; then
-        echo "debian"
-        return
-    fi
-
-    echo "unknown"
-}
-
-install_missing_tools() {
-    local missing_tools=("$@")
-    local system_type=$(detect_system)
-    local pkg_cmd
-    case $system_type in
-        "ubuntu") pkg_cmd="apt" ;;
-        "debian") pkg_cmd="apt-get" ;;
-        *)
-            echo -e "${RED}不支持的系统类型: $system_type${NC}"
-            echo "支持的系统: Ubuntu, Debian"
-            echo "请手动安装: ${missing_tools[*]}"
-            exit 1
-            ;;
-    esac
-
-    echo -e "${YELLOW}检测到缺少工具: ${missing_tools[*]}${NC}"
-    echo "正在自动安装..."
-
-    $pkg_cmd update -qq
-    for tool in "${missing_tools[@]}"; do
-        case $tool in
-            "nft") $pkg_cmd install -y nftables ;;
-            "tc") $pkg_cmd install -y iproute2 ;;
-            "ss") $pkg_cmd install -y iproute2 ;;
-            "jq") $pkg_cmd install -y jq ;;
-            "awk") $pkg_cmd install -y gawk ;;
-            "bc") $pkg_cmd install -y bc ;;
-            "flock") $pkg_cmd install -y util-linux ;;
-            "cron")
-                $pkg_cmd install -y cron
-                systemctl enable cron 2>/dev/null || true
-                systemctl start cron 2>/dev/null || true
-                ;;
-            *) $pkg_cmd install -y "$tool" ;;
-        esac
-    done
-
-    echo -e "${GREEN}依赖工具安装完成${NC}"
-}
-
-check_dependencies() {
-    local silent_mode=${1:-false}
-    local missing_tools=()
-    local required_tools=("nft" "tc" "ss" "jq" "awk" "bc" "unzip" "cron" "curl" "flock" "python3")
-
-    for tool in "${required_tools[@]}"; do
-        if ! command -v "$tool" >/dev/null 2>&1; then
-            missing_tools+=("$tool")
-        fi
-    done
-
-    if [ ${#missing_tools[@]} -gt 0 ]; then
-        install_missing_tools "${missing_tools[@]}"
-
-        local still_missing=()
-        for tool in "${missing_tools[@]}"; do
-            if ! command -v "$tool" >/dev/null 2>&1; then
-                still_missing+=("$tool")
-            fi
-        done
-
-        if [ ${#still_missing[@]} -gt 0 ]; then
-            echo -e "${RED}安装失败，仍缺少工具: ${still_missing[*]}${NC}"
-            echo "请手动安装后重试"
-            exit 1
-        fi
-    fi
-
-    if [ "$silent_mode" != "true" ]; then
-        echo -e "${GREEN}依赖检查通过${NC}"
-    fi
-
-    setup_script_permissions
-    setup_cron_environment
-    local active_ports=($(get_active_ports 2>/dev/null || true))
-    for port in "${active_ports[@]}"; do
-        setup_port_auto_reset_cron "$port" >/dev/null 2>&1 || true
-    done
-}
-
-setup_script_permissions() {
-    if [ -f "$SCRIPT_PATH" ]; then
-        chmod +x "$SCRIPT_PATH" 2>/dev/null || true
-    fi
-}
-
-setup_cron_environment() {
-    # cron 环境补全 PATH；@reboot 恢复重启丢失的 nftables 监控规则
-    local current_cron=$(crontab -l 2>/dev/null || true)
-    local temp_cron=$(mktemp)
-    echo "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" > "$temp_cron"
-    echo "$current_cron" | grep -v "^PATH=" | grep -v "# 端口流量狗开机自恢复" >> "$temp_cron" || true
-    echo "@reboot $SCRIPT_PATH --restore-monitoring >/dev/null 2>&1  # 端口流量狗开机自恢复" >> "$temp_cron"
-    crontab "$temp_cron" 2>/dev/null || true
-    rm -f "$temp_cron"
-}
+# 计划任务始终跟随安装器的活动版本，正在运行的进程仍使用启动时的模块。
+if [[ $SCRIPT_PATH == /opt/port-traffic-dog/releases/*/port-traffic-dog.sh ]]; then
+    readonly CRON_SCRIPT=/usr/local/bin/dog
+else
+    readonly CRON_SCRIPT="$SCRIPT_PATH"
+fi
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 check_root() {
     if [ "$EUID" -ne 0 ]; then
@@ -146,8 +39,6 @@ check_root() {
 init_config() {
     mkdir -p "$CONFIG_DIR" "$(dirname "$LOG_FILE")"
     chmod 700 "$CONFIG_DIR"
-
-    download_notification_modules >/dev/null 2>&1 || true
 
     if [ ! -f "$CONFIG_FILE" ]; then
         cat > "$CONFIG_FILE" << 'EOF'
@@ -187,12 +78,9 @@ init_config() {
 EOF
     fi
 
-    setup_exit_hooks
     migrate_ports_schema
     migrate_notifications_schema
     ensure_vps_port_config
-    setup_expiry_check_cron
-    ensure_monitoring_state
 }
 
 ensure_vps_port_config() {
@@ -209,29 +97,12 @@ ensure_vps_port_config() {
             }'
         log_notification "整机流量监控已启用"
     fi
-    setup_vps_collect_cron
-}
-
-setup_expiry_check_cron() {
-    local temp_cron=$(mktemp)
-    crontab -l 2>/dev/null | grep -v "# 端口流量狗截止日期检查" > "$temp_cron" || true
-    echo "5 0 * * * $SCRIPT_PATH --check-expiry >/dev/null 2>&1  # 端口流量狗截止日期检查" >> "$temp_cron"
-    crontab "$temp_cron" 2>/dev/null || true
-    rm -f "$temp_cron"
 }
 
 remove_expiry_check_cron() {
     local temp_cron=$(mktemp)
     crontab -l 2>/dev/null | grep -v "# 端口流量狗截止日期检查" > "$temp_cron" || true
     crontab "$temp_cron" 2>/dev/null || true
-    rm -f "$temp_cron"
-}
-
-setup_vps_collect_cron() {
-    local temp_cron=$(mktemp)
-    crontab -l 2>/dev/null | grep -v "# 端口流量狗整机流量采集" > "$temp_cron" || true
-    echo "* * * * * $SCRIPT_PATH --collect-vps-traffic >/dev/null 2>&1  # 端口流量狗整机流量采集" >> "$temp_cron"
-    crontab "$temp_cron"
     rm -f "$temp_cron"
 }
 
@@ -547,15 +418,6 @@ save_traffic_data() (
 
     mv "$temp_file" "$TRAFFIC_DATA_FILE"
 )
-
-setup_exit_hooks() {
-    trap 'save_traffic_data_on_exit' EXIT
-    trap 'save_traffic_data_on_exit; exit 1' INT TERM
-}
-
-save_traffic_data_on_exit() {
-    save_traffic_data >/dev/null 2>&1
-}
 
 restore_monitoring_if_needed() {
     local active_ports=($(get_active_ports 2>/dev/null || true))
@@ -1262,7 +1124,7 @@ get_rule_id() {
 migrate_ports_schema() {
     [ -f "$CONFIG_FILE" ] || return 0
     local need
-    need=$(jq -r '[.ports | to_entries[] | select((.value.counter_key // null) == null or .value.rule_id == null)] | length' "$CONFIG_FILE" 2>/dev/null || echo 0)
+    need=$(jq -r '[.ports | del(.["00"]) | to_entries[] | select((.value.counter_key // null) == null or .value.rule_id == null)] | length' "$CONFIG_FILE" 2>/dev/null || echo 0)
     [ "$need" -eq 0 ] && return 0
 
     # 清洗 CRLF 换行符，避免污染 jq 参数与字符串匹配
@@ -1272,6 +1134,7 @@ migrate_ports_schema() {
     local k
     for k in "${keys[@]}"; do
         k=${k%$'\r'}
+        [[ $k != "$VPS_PORT_ID" ]] || continue
         local ck rid
         ck=$(derive_counter_key "$k")
         rid=$(derive_rule_id "$k")
@@ -1299,13 +1162,6 @@ migrate_notifications_schema() {
         | del(.notifications.wecom)
     '
     log_notification "通知配置已迁移（telegram 加 api_host，wecom 重命名为 webhook）"
-
-    local temp_cron=$(mktemp)
-    crontab -l 2>/dev/null | grep -v "# 端口流量狗企业wx 通知" > "$temp_cron" || true
-    crontab "$temp_cron"
-    rm -f "$temp_cron"
-    setup_telegram_notification_cron 2>/dev/null || true
-    setup_webhook_notification_cron 2>/dev/null || true
 }
 
 generate_port_range_mark() {
@@ -1483,7 +1339,7 @@ show_main_menu() {
     collect_vps_traffic
 
     echo -e "${BLUE}=== 端口流量狗 v$SCRIPT_VERSION ===${NC}"
-    echo -e "${GREEN}了解更多:${NC}https://zywe.de | ${GREEN}项目开源:${NC}https://github.com/zywe03/realm-xwPF"
+    echo -e "${GREEN}项目开源:${NC}https://github.com/MavisTok/realm-xwPF-ZDY"
     echo -e "${GREEN}一只轻巧的‘守护犬’，时刻守护你的端口流量 | 快捷命令: dog${NC}"
     echo
 
@@ -1502,7 +1358,7 @@ show_main_menu() {
 
     echo -e "${BLUE}1.${NC} 添加/删除端口监控     ${BLUE}2.${NC} 端口限制设置管理"
     echo -e "${BLUE}3.${NC} 流量重置管理          ${BLUE}4.${NC} 一键导出/导入配置"
-    echo -e "${BLUE}5.${NC} 安装依赖(更新)脚本    ${BLUE}6.${NC} 卸载脚本"
+    echo -e "${BLUE}5.${NC} 从 GitHub 更新    ${BLUE}6.${NC} 检查 233boy 安装"
     echo -e "${BLUE}7.${NC} 通知管理              ${BLUE}8.${NC} sing-box 节点管理"
     echo -e "${BLUE}0.${NC} 退出"
     echo
@@ -1513,11 +1369,21 @@ show_main_menu() {
         2) manage_traffic_limits ;;
         3) manage_traffic_reset ;;
         4) manage_configuration ;;
-        5) install_update_script ;;
-        6) uninstall_script ;;
+        5)
+            if install_update_script; then exec /usr/local/bin/dog; fi
+            read -r -p "更新未全部完成，按回车键返回..."
+            show_main_menu ;;
+        6)
+            bash "${SCRIPT_PATH%/*}/notifications/install-singbox.sh" || true
+            read -r -p "按回车键返回..."
+            show_main_menu ;;
         7) manage_notifications ;;
         8)
-            python3 -I -B "${SCRIPT_PATH%/*}/notifications/singbox_node.py" --menu || read -r -p "按回车键返回..."
+            if bash "${SCRIPT_PATH%/*}/notifications/install-singbox.sh"; then
+                python3 -I -B "${SCRIPT_PATH%/*}/notifications/singbox_node.py" --menu || read -r -p "按回车键返回..."
+            else
+                read -r -p "安装未完成，按回车键返回..."
+            fi
             NFT_TABLE_CACHE=""
             show_main_menu ;;
 
@@ -3488,8 +3354,6 @@ import_config() {
         fi
     done
 
-    echo "正在更新通知模块..."
-    download_notification_modules >/dev/null 2>&1 || true
 
     rm -rf "$temp_dir"
 
@@ -3512,144 +3376,20 @@ import_config() {
     manage_configuration
 }
 
-# 先写临时文件再原子替换：curl -o 会直接截断目标，下载中断时半截文件会覆盖原文件
-download_with_sources() {
-    local url="$1" target="$2"
-    local tmp_dir tmp
-    tmp_dir=$(mktemp -d "${target}.download.XXXXXX") || return 1
-    tmp="$tmp_dir/file"
-
-    if curl -fsSL --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT "$url" -o "$tmp" 2>/dev/null && [ -s "$tmp" ] &&
-       mv -fT -- "$tmp" "$target"; then
-        rmdir "$tmp_dir"
-        echo -e "${GREEN}下载成功${NC}"
-        return 0
+install_update_script() (
+    local installer="${SCRIPT_PATH%/*}/install.sh" tmp
+    if [[ ! -f $installer ]]; then
+        tmp=$(mktemp) || exit 1
+        trap 'rm -f "$tmp"' EXIT
+        curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 60 \
+            https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh -o "$tmp" || exit 1
+        installer=$tmp
     fi
-
-    rm -f -- "$tmp"
-    rmdir "$tmp_dir"
-    echo -e "${RED}下载失败${NC}"
-    return 1
-}
-
-download_notification_modules() {
-    local notifications_dir="$CONFIG_DIR/notifications"
-    local bundled="$(dirname "$SCRIPT_PATH")/notifications"
-    if [ -f "$bundled/telegram.sh" ] && [ -f "$bundled/webhook.sh" ]; then
-        mkdir -p "$notifications_dir" || return 1
-        [ "$bundled" -ef "$notifications_dir" ] && return 0
-        install -m 700 "$bundled/telegram.sh" "$bundled/webhook.sh" "$notifications_dir/"
-        return $?
-    fi
-    local temp_dir=$(mktemp -d)
-    local repo_url="https://github.com/zywe03/realm-xwPF/archive/refs/heads/main.zip"
-
-    if download_with_sources "$repo_url" "$temp_dir/repo.zip" &&
-       (cd "$temp_dir" && unzip -q repo.zip) &&
-       rm -rf "$notifications_dir" &&
-       cp -r "$temp_dir/realm-xwPF-main/notifications" "$notifications_dir" &&
-       chmod +x "$notifications_dir"/*.sh; then
-        rm -rf "$temp_dir"
-        return 0
-    else
-        rm -rf "$temp_dir"
-        return 1
-    fi
-}
-
-install_update_script() {
-    echo "托管安装已禁用自动更新及卸载"; return 1
-    echo -e "${BLUE}安装依赖(更新)脚本${NC}"
-    echo "────────────────────────────────────────────────────────"
-
-    echo -e "${YELLOW}正在检查系统依赖...${NC}"
-    check_dependencies true
-
-    if [ -f "$TELEGRAM_CONTROL" ]; then
-        echo "当前为 Telegram 双向管理版，已跳过上游覆盖。请使用同一版本的主脚本和 notifications/ 目录更新。"
-        read -p "按回车键返回..."
-        show_main_menu
-        return
-    fi
-
-    echo -e "${YELLOW}正在检查脚本更新...${NC}"
-    local remote_ver=$(curl -sL --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT \
-        "$SCRIPT_URL" 2>/dev/null | \
-        grep -E '^readonly SCRIPT_VERSION=' | head -1 | cut -d'"' -f2)
-
-    if [ -z "$remote_ver" ]; then
-        echo -e "${RED}无法获取远端版本，请检查网络连接${NC}"
-        echo "────────────────────────────────────────────────────────"
-        read -p "按回车键返回..."
-        show_main_menu
-        return
-    fi
-
-    if [ "$remote_ver" = "$SCRIPT_VERSION" ]; then
-        echo -e "${GREEN}✓ 脚本已是最新版本 ($SCRIPT_VERSION)${NC}"
-        echo "────────────────────────────────────────────────────────"
-        read -p "按回车键返回..."
-        show_main_menu
-        return
-    fi
-
-    echo -e "${YELLOW}发现脚本新版本: ${SCRIPT_VERSION} → ${remote_ver}${NC}"
-    read -p "是否更新脚本？(y/n) [默认: y]: " update_choice
-    update_choice="${update_choice:-y}"
-    if ! [[ "$update_choice" =~ ^[Yy]$ ]]; then
-        echo -e "${BLUE}使用现有版本${NC}"
-        echo "────────────────────────────────────────────────────────"
-        read -p "按回车键返回..."
-        show_main_menu
-        return
-    fi
-
-    local temp_file=$(mktemp)
-    if ! download_with_sources "$SCRIPT_URL" "$temp_file"; then
-        echo -e "${RED} 下载失败，请检查网络连接${NC}"
-        rm -f "$temp_file"
-        echo "────────────────────────────────────────────────────────"
-        read -p "按回车键返回..."
-        show_main_menu
-        return
-    fi
-
-    if [ ! -s "$temp_file" ] || ! grep -q "端口流量狗" "$temp_file" 2>/dev/null; then
-        echo -e "${RED} 下载文件验证失败${NC}"
-        rm -f "$temp_file"
-        echo "────────────────────────────────────────────────────────"
-        read -p "按回车键返回..."
-        show_main_menu
-        return
-    fi
-
-    mv "$temp_file" "$SCRIPT_PATH"
-    chmod +x "$SCRIPT_PATH"
-    create_shortcut_command
-
-    echo -e "${YELLOW}正在更新通知模块...${NC}"
-    download_notification_modules >/dev/null 2>&1 || true
-
-    echo -e "${GREEN}脚本已更新到 ${remote_ver}${NC}"
-    echo -e "${GREEN}通知模块已更新${NC}"
-    echo -e "${YELLOW}正在重启脚本使新版本生效...${NC}"
-    sleep 1
-    exec bash "$SCRIPT_PATH"
-}
-
-create_shortcut_command() {
-    if [ ! -f "/usr/local/bin/$SHORTCUT_COMMAND" ]; then
-        cat > "/usr/local/bin/$SHORTCUT_COMMAND" << EOF
-#!/bin/bash
-exec bash "$SCRIPT_PATH" "\$@"
-EOF
-        chmod +x "/usr/local/bin/$SHORTCUT_COMMAND" 2>/dev/null || true
-        echo -e "${GREEN}快捷命令 '$SHORTCUT_COMMAND' 创建成功${NC}"
-    fi
-}
+    bash "$installer" "$@"
+)
 
 uninstall_script() {
-    echo "托管安装已禁用自动更新及卸载"; return 1
+    echo "托管安装已禁用卸载"; return 1
     echo -e "${BLUE}卸载脚本${NC}"
     echo "────────────────────────────────────────────────────────"
 
@@ -3770,7 +3510,7 @@ manage_webhook_notifications() {
 }
 
 setup_telegram_notification_cron() {
-    local script_path="$SCRIPT_PATH"
+    local script_path="$CRON_SCRIPT"
     local temp_cron=$(mktemp)
 
     crontab -l 2>/dev/null | awk '!/# 端口流量狗Telegram通知/' > "$temp_cron" || { rm -f "$temp_cron"; return 1; }
@@ -3795,7 +3535,7 @@ setup_telegram_notification_cron() {
 }
 
 setup_webhook_notification_cron() {
-    local script_path="$SCRIPT_PATH"
+    local script_path="$CRON_SCRIPT"
     local temp_cron=$(mktemp)
     crontab -l 2>/dev/null | grep -v "# 端口流量狗Webhook通知" > "$temp_cron" || true
 
@@ -3869,7 +3609,7 @@ export_notification_functions() {
 
 setup_port_auto_reset_cron() {
     local port="$1"
-    local script_path="$SCRIPT_PATH"
+    local script_path="$CRON_SCRIPT"
     local temp_cron=$(mktemp)
 
     filter_reset_cron "$port" > "$temp_cron" || { rm -f "$temp_cron"; return 1; }
@@ -3914,7 +3654,7 @@ format_status_message() {
     local daily_total=$(get_daily_total_traffic)
 
     local message="<b>${notification_icon} 端口流量狗 v${SCRIPT_VERSION}</b> | ⏰ ${timestamp}
-了解更多:<code>https://zywe.de</code> | 项目开源:<code>https://github.com/zywe03/realm-xwPF</code>
+项目开源:<code>https://github.com/MavisTok/realm-xwPF-ZDY</code>
 一只轻巧的'守护犬'，时刻守护你的端口流量 | 快捷命令: dog
 ---
 $(format_vps_traffic_line "plain")
@@ -3936,7 +3676,7 @@ format_text_status_message() {
     local daily_total=$(get_daily_total_traffic)
 
     local message="${notification_icon} 端口流量狗 v${SCRIPT_VERSION} | ⏰ ${timestamp}
-了解更多: https://zywe.de | 项目开源: https://github.com/zywe03/realm-xwPF
+项目开源: https://github.com/MavisTok/realm-xwPF-ZDY
 一只轻巧的'守护犬'，时刻守护你的端口流量 | 快捷命令: dog
 ---
 $(format_vps_traffic_line "plain")
@@ -3958,7 +3698,7 @@ format_markdown_status_message() {
     local daily_total=$(get_daily_total_traffic)
 
     local message="**${notification_icon} 端口流量狗 v${SCRIPT_VERSION}** | ⏰ ${timestamp}
-了解更多: \`https://zywe.de\` | 项目开源: \`https://github.com/zywe03/realm-xwPF\`
+项目开源: \`https://github.com/MavisTok/realm-xwPF-ZDY\`
 一只轻巧的'守护犬'，时刻守护你的端口流量 | 快捷命令: dog
 ---
 $(format_vps_traffic_line "markdown")
@@ -4021,14 +3761,25 @@ send_status_notification() {
     fi
 }
 
-ensure_monitoring_state() {
-    mkdir -p "$CONFIG_DIR"
-    exec 9>"$CONFIG_DIR/.restore.lock"
-    flock 9
-    init_nftables
-    restore_monitoring_if_needed
-    flock -u 9 2>/dev/null || true
-    exec 9>&-
+initialize_installation() {
+    local helper="${SCRIPT_PATH%/*}/notifications/maintenance.py"
+    init_config
+    # 有整表快照时优先还原计数器和 quota.used，不以空表覆盖备份。
+    if [[ -s $CONFIG_DIR/monitor.nft ]] && ! nft list table inet port_traffic_monitor >/dev/null 2>&1; then
+        python3 -I -B "$helper" restore
+    else
+        (
+            exec 9>"$CONFIG_DIR/.restore.lock"
+            flock 9
+            init_nftables
+            for chain in input output forward; do
+                nft list chain inet port_traffic_monitor "$chain" >/dev/null
+            done
+            if [[ ! -s $CONFIG_DIR/monitor.nft ]]; then restore_monitoring_if_needed; fi
+        )
+        python3 -I -B "$helper" snapshot
+    fi
+    python3 -I -B "$helper" install-cron
 }
 
 main() {
@@ -4036,6 +3787,12 @@ main() {
     local helper="${SCRIPT_PATH%/*}/notifications/maintenance.py"
     if [ $# -gt 0 ]; then
         case $1 in
+            --install|install|--update|update)
+                shift
+                install_update_script "$@"
+                exit 0 ;;
+            --install-233boy) exec bash "${SCRIPT_PATH%/*}/notifications/install-singbox.sh" ;;
+            --initialize) initialize_installation; exit 0 ;;
             --collect-vps-traffic)
                 collect_vps_traffic
                 exit 0
@@ -4122,23 +3879,19 @@ main() {
         esac
     fi
 
-    # Managed installation: never bootstrap, overwrite cron or self-update on menu entry.
-    [ -s "$CONFIG_FILE" ] || exit 1
-
     if [ $# -gt 0 ]; then
         case $1 in
             --check-deps)
+                for tool in nft tc ss ip jq awk cron crontab curl wget bc unzip python3 flock; do
+                    command -v "$tool" >/dev/null || { echo "缺少 $tool，请运行 dog update"; exit 1; }
+                done
+                python3 -I -c 'from zoneinfo import ZoneInfo; ZoneInfo("Asia/Shanghai")'
                 echo -e "${GREEN}依赖检查通过${NC}"
                 exit 0
                 ;;
             --version)
                 echo -e "${BLUE}$SCRIPT_NAME v$SCRIPT_VERSION${NC}"
-                echo -e "${GREEN}了解更多:${NC} https://zywe.de"
-                echo -e "${GREEN}项目开源:${NC} https://github.com/zywe03/realm-xwPF"
-                exit 0
-                ;;
-            --install)
-                install_update_script
+                echo -e "${GREEN}项目开源:${NC} https://github.com/MavisTok/realm-xwPF-ZDY"
                 exit 0
                 ;;
             --uninstall)
@@ -4150,8 +3903,8 @@ main() {
                 echo "选项:"
                 echo "  --check-deps              检查依赖工具"
                 echo "  --version                 显示版本信息"
-                echo "  --install                 安装/更新脚本"
-                echo "  --uninstall               卸载脚本"
+                echo "  --install / --update      从 MavisTok/realm-xwPF-ZDY 安装或更新"
+                echo "  --install-233boy          检测并补装节点管理脚本"
                 echo "  --send-status             发送所有启用的状态通知"
                 echo "  --send-telegram-status    发送Telegram状态通知"
                 echo "  --telegram-poll           轮询管理员私聊命令（cron 用）"
@@ -4167,6 +3920,12 @@ main() {
         esac
     fi
 
+    if [[ ! -e $CONFIG_FILE ]]; then
+        install_update_script
+        exit 0
+    fi
+    jq -e '.ports | type=="object"' "$CONFIG_FILE" >/dev/null || { echo "配置文件损坏，未覆盖。"; exit 1; }
+    trap 'python3 -I -B "${SCRIPT_PATH%/*}/notifications/maintenance.py" snapshot || echo "监控快照保存失败，请检查 nftables。" >&2' EXIT
     show_main_menu
 }
 

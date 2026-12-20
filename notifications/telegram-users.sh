@@ -136,7 +136,7 @@ tg_viewer() {
                     traffic=$(get_port_monthly_usage "$port") || return 1
                     label="$port · $(format_bytes "$traffic")"
                 fi
-                rows=$(jq -c --arg label "$label" --arg p "$port" '. + [[[$label,"/port "+$p]]]' <<< "$rows") || return 1
+                rows=$(jq -c --arg caption "$label" --arg p "$port" '. + [[[$caption,"/port "+$p]]]' <<< "$rows") || return 1
             done
             rows=$(jq -c --arg cmd "$cmd" --argjson page "$page" --argjson count "$count" '
                 def link($p): $cmd+" "+($p|tostring);

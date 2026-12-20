@@ -1,5 +1,14 @@
 # 端口流量狗更新日志
 
+## 1.5.0
+
+- 新增全新服务器安装和 `dog update` 更新命令，统一从 MavisTok 的 GitHub 仓库拉取完整程序。
+- 自动检测 233boy 和 sing-box，首次安装时使用空入站配置。支持 `--dog-only` 单独安装流量监控。
+- 兼容尚无端口的监控快照。使用稳定的定时任务入口，更新时备份配置并保留原节点、用量和用户授权。
+- 修复 Debian 自带 jq 1.6 无法解析 Telegram 列表按钮的问题。
+
+[安装与更新](docs/port-traffic-dog-README.md#upgrade)
+
 ## 1.4.4-tg.5+local1
 
 ### 节点管理

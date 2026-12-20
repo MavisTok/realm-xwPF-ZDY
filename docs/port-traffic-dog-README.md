@@ -5,7 +5,7 @@
 <h1 align="center">端口流量狗 · Port Traffic Dog</h1>
 
 <p align="center">
-  <a href="#upgrade">升级</a> · <a href="#telegram-control">启用 Telegram</a> · <a href="#access">用户授权</a> · <a href="#nodes">管理节点</a> · <a href="#commands">命令速查</a>
+  <a href="#upgrade">安装与升级</a> · <a href="#telegram-control">启用 Telegram</a> · <a href="#access">用户授权</a> · <a href="#nodes">管理节点</a> · <a href="#commands">命令速查</a>
 </p>
 
 端口流量狗使用 nftables 和 tc 统计流量、管理配额和限制带宽。增强版支持在终端和 Telegram 私聊中管理 233boy/sing-box 直连节点。
@@ -71,40 +71,51 @@
 - **多用户场景**：为不同端口(用户)添加备注，方便管理
 
 <a id="upgrade"></a>
-## 🚀 更新已有托管安装
+## 安装与更新
 
-[下载 port-traffic-dog-tg.tar.gz](https://github.com/MavisTok/realm-xwPF-ZDY/raw/refs/heads/main/port-traffic-dog-tg.tar.gz) · [更新日志](../CHANGELOG.md)
+适用于 Debian 11+ 或 Ubuntu 22.04+，需要 root、systemd 和可用的 nftables。以下命令均在 root 终端执行，精简系统请先用 `apt-get update && apt-get install -y ca-certificates curl` 补齐下载工具。
 
-本包面向已有 `/etc/port-traffic-dog/config.json`、监控表和定时任务的 Debian/Ubuntu 服务器。入口不会自动初始化空机、安装依赖或覆盖已有计划任务。请先备份流量狗、sing-box（包括隐藏目录）、旧脚本和 root 的 crontab。核对 `readlink -f /usr/local/bin/dog` 及 crontab 指向的位置，在原脚本目录以 root 更新。以下以 `/opt/port-traffic-dog` 为例，压缩包放在当前目录。
-
-```bash
-tar -xzf port-traffic-dog-tg.tar.gz -C /opt/port-traffic-dog
-cd /opt/port-traffic-dog
-chmod 700 port-traffic-dog.sh
-bash port-traffic-dog.sh --version
-bash port-traffic-dog.sh
-```
-
-主脚本和同级 `notifications/` 必须一起更新，由 root 管理。已有 Telegram 管理员将获得节点增删及重启权限，升级前请核对授权。不要用单文件下载覆盖本版。
-
-<details>
-<summary>上游原版安装方式（仅单向推送，不包含本仓库的增强功能）</summary>
-
-### 方式一：直接安装
+### 首次安装或从旧版迁移
 
 ```bash
-wget -O port-traffic-dog.sh https://raw.githubusercontent.com/zywe03/realm-xwPF/main/port-traffic-dog.sh && chmod +x port-traffic-dog.sh && ./port-traffic-dog.sh
+curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash
 ```
 
-### 方式二：使用加速源
+安装后执行 `dog`。主菜单 **8** 管理节点，**7 → 3** 配置 Telegram 私聊管理。原有管理员升级后具有节点增删和服务重启权限，请预先核对授权。
+
+- 程序从 [MavisTok/realm-xwPF-ZDY](https://github.com/MavisTok/realm-xwPF-ZDY) 的 `main` 分支整体下载。安装器会补齐依赖、启用 cron、创建整机监控项和 nftables 监控表。
+- 自动检测同机的 [233boy 管理脚本](https://github.com/233boy/sing-box/tree/6082f1bf70ed4550a5fbd5c9fe147ba5228189d5) 和 [sing-box 内核](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10)。新装时下载固定版本并校验 SHA-256，注册并启动 systemd 服务，默认没有入站监听。支持 amd64、arm64。
+- 已有完整的 233boy 安装会跳过，不更换内核或重启服务。若仅缺少整个 `sh/` 且系统服务路径吻合，会补回管理脚本。其他冲突安装保持原样。遇到下载失败或冲突，流量狗可独立使用，排查后用 `dog --install-233boy` 重试。
+- 只安装监控时使用下列命令。以后执行 `dog update --dog-only` 跳过 233boy。进入本机菜单 **6** 或 **8** 会检测并补装。
 
 ```bash
-wget -O port-traffic-dog.sh https://v6.gh-proxy.org/https://raw.githubusercontent.com/zywe03/realm-xwPF/main/port-traffic-dog.sh && chmod +x port-traffic-dog.sh && ./port-traffic-dog.sh
+curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash -s -- --dog-only
 ```
 
-若加速源失效，可多次重试或更换其他具有内置加速功能的代理源
+### 日常更新
 
-</details>
+```bash
+dog update
+dog --version
+dog --check-deps
+```
+
+主菜单 **5** 和 `dog --update` 也可以更新。旧版尚无更新命令时使用首次安装命令。更新前建议另行备份 `/etc/port-traffic-dog/`、`/etc/sing-box/`（含隐藏目录）和 root 的 crontab。
+
+程序按版本目录放在 `/opt/port-traffic-dog/releases/`。通过检查后切换 `current` 链接，快捷命令 `/usr/local/bin/dog` 指向活动版本。旧版本保留，安装前的配置、快捷命令和计划任务备份位于 `/opt/port-traffic-dog/backups/`。备份可能包含凭据，仅限 root 读取。
+
+安装器重新生成流量狗自己的定时任务，保留其他任务。默认开机恢复监控、每分钟采集整机流量、每 5 分钟保存监控快照、每天检查到期规则。推送、机器人轮询和配额重置按原配置启用。
+
+### 手动下载程序包
+
+[下载完整程序包](https://github.com/MavisTok/realm-xwPF-ZDY/raw/refs/heads/main/port-traffic-dog-tg.tar.gz) · [更新日志](../CHANGELOG.md)
+
+在空目录解压后执行以下命令。此模式使用本地程序文件，缺失的系统依赖和 233boy 仍需联网获取。
+
+```bash
+tar -xzf port-traffic-dog-tg.tar.gz
+bash install.sh --local
+```
 
 ## 系统要求
 
@@ -119,7 +130,7 @@ wget -O port-traffic-dog.sh https://v6.gh-proxy.org/https://raw.githubuserconten
 - `bc` - 基础计算器，用于流量单位转换
 - `unzip` - 解压缩工具
 - `curl`、`cron`、`flock`（util-linux）- Telegram 轮询、定时任务和防重复执行
-- `python3`（建议 3.9 以上并安装 tzdata，定时维护使用 zoneinfo）- 节点管理和监控快照
+- `python3`（3.9 以上并安装 tzdata，定时维护使用 zoneinfo）- 节点管理和监控快照
 
 ### 配置文件位置
 
@@ -162,7 +173,7 @@ wget -O port-traffic-dog.sh https://v6.gh-proxy.org/https://raw.githubuserconten
 
 1. 使用**专用机器人**，先私聊发送 `/start`。在启用之前查 `getUpdates`，确认自己私聊消息中的 `message.from.id`（正整数）。不要使用群号、用户名或机器人 ID。不要分享 Bot Token 或含 Token 的地址。
 2. 在服务器主菜单选择 **7. 通知管理 → 3. Telegram 双向端口管理 → 1. 授权/更换管理员并开启**，填写个人 ID 并确认。只有一个管理员可管理全部设置，可另行分配查询和自助换端口权限。推送 Chat ID 可以仍是群号。若只需管理，可在“Telegram机器人通知 → 通知设置管理”中关闭状态推送。
-3. 等到下一分钟，私聊机器人发送 `/start` 或 `/menu`，打开按钮面板。已启用上一版双向管理的用户，原位更新主脚本以及整个 `notifications/` 目录（包括 `telegram-node.sh`、`singbox_node.py` 等所有文件），确认依赖已安装，等下一轮轮询即可，无需重新授权。
+3. 等到下一分钟，私聊机器人发送 `/start` 或 `/menu`，打开按钮面板。已有双向管理用户更新后等待下一轮轮询即可，无需重新授权。
 
 ### 5. 使用手机按钮面板
 
@@ -189,7 +200,7 @@ wget -O port-traffic-dog.sh https://v6.gh-proxy.org/https://raw.githubuserconten
 <a id="nodes"></a>
 ### 7. 233boy/sing-box 节点管理与流量迁移
 
-适配 [233boy/sing-box](https://github.com/233boy/sing-box) 的标准 systemd 安装方式（参考 `6082f1b`）。要求流量狗和 sing-box 在**同一台服务器**，服务名为 `sing-box`，程序为 `/etc/sing-box/bin/sing-box`，启动配置为 `/etc/sing-box/config.json` 和 `/etc/sing-box/conf/`。不代装 sing-box。
+适配 [233boy/sing-box](https://github.com/233boy/sing-box) 的标准 systemd 安装方式（参考 `6082f1b`）。要求流量狗和 sing-box 在**同一台服务器**，服务名为 `sing-box`，程序为 `/etc/sing-box/bin/sing-box`，启动配置为 `/etc/sing-box/config.json` 和 `/etc/sing-box/conf/`。安装器会自动检测并补装。
 
 **操作入口**：服务器运行 `dog` → **8. sing-box 节点管理**，无需启用 Telegram。管理员也可私聊 `/nodes` 或点主页的「节点管理」。列表按端口显示受支持的节点、实际监听状态和独立监控状态。监听状态来自本机 `ss`，不代表外网可达。所有变更在本机输入 `YES` 或点击私聊确认按钮后执行。普通用户的自助换端口授权不含增删和暂停权限。
 
@@ -264,9 +275,3 @@ wget -O port-traffic-dog.sh https://v6.gh-proxy.org/https://raw.githubuserconten
 1. 在对应平台(企业微信/飞书/钉钉)的群中添加群机器人
 2. 获取机器人的 Webhook URL
 3. 脚本「1. 配置Webhook信息」中先选平台(企业微信/飞书/钉钉)，再粘贴 Webhook URL 与服务器名称
-
----
-
-## 支持上游作者 zywe
-
-<img src="./zywe_赞赏码.jpg" alt="zywe赞赏码" width="50%">

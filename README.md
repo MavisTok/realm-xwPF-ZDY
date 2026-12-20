@@ -6,16 +6,37 @@
 
 <p align="center">
   在服务器终端或 Telegram 私聊里管理 sing-box 节点、流量配额和带宽。<br>
-  <a href="https://github.com/MavisTok/realm-xwPF-ZDY/raw/refs/heads/main/port-traffic-dog-tg.tar.gz"><strong>下载增强版升级包</strong></a> ·
+  <a href="https://github.com/MavisTok/realm-xwPF-ZDY/raw/refs/heads/main/port-traffic-dog-tg.tar.gz"><strong>下载完整程序包</strong></a> ·
   <a href="docs/port-traffic-dog-README.md">使用手册</a> ·
   <a href="CHANGELOG.md">更新日志</a> ·
   <a href="#realm">Realm 转发</a> ·
   <a href="docs/README_EN.md">Realm in English</a>
 </p>
 
+## 一键安装与更新
+
+适用于使用 systemd 的 **Debian 11+、Ubuntu 22.04+**。以下命令在 root 终端运行。全新服务器和旧版升级使用同一条命令。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash
+```
+
+精简系统如果没有 curl，先运行 `apt-get update && apt-get install -y ca-certificates curl`。安装器从本仓库 `main` 下载完整程序，安装依赖，初始化监控和定时任务。首次安装会自动检测并补装 **233boy 与 sing-box**，支持 amd64 和 arm64。默认不创建节点，已有标准安装保持原状。
+
+| 常用操作 | 命令 |
+| --- | --- |
+| 打开控制台 | `dog` |
+| 从本仓库更新 | `dog update` 或主菜单 **5** |
+| 检查或补装 233boy | `dog --install-233boy` 或主菜单 **6** |
+| 查看版本和检查依赖 | `dog --version`、`dog --check-deps` |
+
+只需要流量监控时，在上面的一键命令末尾把 `| bash` 换成 `| bash -s -- --dog-only`。后续使用 `dog update --dog-only`。首次进入本机节点管理时会再次检查并补装 233boy。
+
+升级前请备份配置并核对 Telegram 管理员。更新会保留已有端口、流量、授权、配额和暂停状态。详见[安装与升级说明](docs/port-traffic-dog-README.md#upgrade)。
+
 ## 管理节点
 
-已有托管安装可在服务器运行 `dog`，选择 **8. sing-box 节点管理**。启用 Telegram 双向管理后，管理员也可私聊机器人发送 `/nodes`，查看监听状态、端口和关联监控。
+在服务器运行 `dog`，选择 **8. sing-box 节点管理**。启用 Telegram 双向管理后，管理员也可私聊机器人发送 `/nodes`，查看监听状态、端口和关联监控。
 
 | 想做什么 | 管理员私聊示例 | 执行结果 |
 | --- | --- | --- |
@@ -27,12 +48,6 @@
 
 以上是独立示例。节点变更需要确认，除删除已暂停节点外，操作会重启整个 sing-box 服务。**删除监控**使用独立命令 `/delete`，不会删除节点。
 
-## 升级端口流量狗
-
-1. 确认 Debian 或 Ubuntu 服务器已有流量狗配置、监控表和定时任务。管理节点还需要同机安装 [233boy/sing-box](https://github.com/233boy/sing-box)，支持标准单端口直连配置。
-2. 备份配置和 root 的 crontab。按[升级步骤](docs/port-traffic-dog-README.md#upgrade)将主脚本和整个 `notifications/` 目录一起更新。增强版不会自动初始化空机。
-3. 运行 `dog` 查看菜单。要使用手机管理，按[授权指南](docs/port-traffic-dog-README.md#telegram-control)开启机器人私聊。已有管理员在升级后会获得节点增删和服务重启权限。
-
 [协议与凭据](docs/port-traffic-dog-README.md#nodes) · [用户授权](docs/port-traffic-dog-README.md#access) · [全部私聊命令](docs/port-traffic-dog-README.md#commands)
 
 ---
@@ -40,7 +55,7 @@
 <a id="realm"></a>
 ## Realm 转发与链路测试
 
-本仓库基于 [zywe03/realm-xwPF](https://github.com/zywe03/realm-xwPF)。下方保留上游 Realm 的安装和转发说明。上游一键安装及菜单按需下载的是原版脚本，增强版请使用页首升级包。
+本仓库基于 [zywe03/realm-xwPF](https://github.com/zywe03/realm-xwPF)。Realm 是可选的转发组件。使用下方命令从本仓库安装，运行 `pf` 后选择 **6** 可安装或打开端口流量狗。
 
 ## 脚本界面预览
 
@@ -115,18 +130,11 @@ DTAG
 
 ## Realm 快速开始
 
-### 一键安装
+### 安装 Realm
 
 ```bash
-wget -qO- https://raw.githubusercontent.com/zywe03/realm-xwPF/main/xwPF.sh | sudo bash -s install
+curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/xwPF.sh | bash -s install
 ```
-
-### 网络受限使用加速源,一键安装
-
-```bash
-wget -qO- https://v6.gh-proxy.org/https://raw.githubusercontent.com/zywe03/realm-xwPF/main/xwPF.sh | sudo bash -s install
-```
-若加速源失效，可多次重试或更换其他具有内置加速功能的代理源
 
 ## Realm 离线安装
 
@@ -137,8 +145,8 @@ wget -qO- https://v6.gh-proxy.org/https://raw.githubusercontent.com/zywe03/realm
 
 **1. 在有网络的设备上下载以下文件**
 
-- **主脚本**：[xwPF.sh](https://github.com/zywe03/realm-xwPF/raw/main/xwPF.sh)
-- **模块文件**（全部需要）：https://github.com/zywe03/realm-xwPF/tree/main/lib
+- **主脚本**：[xwPF.sh](https://github.com/MavisTok/realm-xwPF-ZDY/raw/main/xwPF.sh)
+- **模块文件**（全部需要）：https://github.com/MavisTok/realm-xwPF-ZDY/tree/main/lib
 
 - **Realm 程序**（根据系统架构选择）：
 
@@ -389,17 +397,12 @@ IP地址：MPTCP协议需要知道可以使用哪些IP地址建立子流
     ├── realm-health-check.service       # 健康检查服务
     └── realm-health-check.timer         # 健康检查定时器
 
-端口流量狗上游原版（选择端口流量狗时下载）
-├── /usr/local/bin/port-traffic-dog.sh   # 端口流量狗脚本
-├── /usr/local/bin/dog                   # 快捷启动命令
-└── /etc/port-traffic-dog/
-    ├── config.json                      # 流量监控配置文件
-    ├── traffic_data.json                # 流量数据备份
-    ├── vps_traffic.json                 # 整机流量采集数据
-    ├── notifications/                   # 通知模块目录
-    │   ├── telegram.sh                  # Telegram通知模块
-    │   └── webhook.sh                   # Webhook通知模块(企业微信/飞书/钉钉)
-    └── logs/                            # 日志目录
+端口流量狗（首次选择时安装）
+├── /usr/local/bin/dog                   # 快捷命令
+├── /opt/port-traffic-dog/current/        # 活动版本及 notifications 模块
+├── /opt/port-traffic-dog/backups/        # 更新前备份
+├── /etc/port-traffic-dog/               # 配置、流量快照和日志
+└── /etc/sing-box/                       # 可选节点组件和配置
 
 中转网络链路测试（选择链路测试时下载）
 └── /usr/local/bin/speedtest.sh          # 网络链路测试脚本

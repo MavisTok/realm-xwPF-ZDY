@@ -56,7 +56,7 @@ tg_configure_control() {
             .notifications.telegram.control = {enabled:true, admin_id:$id, offset:$offset, since:$now}' || return 1
         tmp=$(mktemp) || return 1
         crontab -l > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
-        printf '* * * * * %q --telegram-poll >/dev/null 2>&1  # 端口流量狗Telegram管理\n' "$SCRIPT_PATH" >> "$tmp"
+        printf '* * * * * %q --telegram-poll >/dev/null 2>&1  # 端口流量狗Telegram管理\n' "$CRON_SCRIPT" >> "$tmp"
         crontab "$tmp" || { rm -f "$tmp"; return 1; }
         rm -f "$tmp"
         echo '已开启。下一分钟起可私聊机器人发送 /start 打开管理面板。'
