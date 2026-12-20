@@ -410,20 +410,3 @@ IP地址：MPTCP协议需要知道可以使用哪些IP地址建立子流
 MPTCP（启用MPTCP时创建）
 └── /etc/sysctl.d/90-enable-MPTCP.conf   # MPTCP系统配置
 ```
-
-## 🤝 技术支持
-
-- **其他开源项目：** [https://github.com/zywe03](https://github.com/zywe03)
-- **了解更多：** [https://zywe.de](https://zywe.de)
-- **问题反馈：** [GitHub Issues](https://github.com/zywe03/realm-xwPF/issues)
-- **Linux.do** [https://linux.do/](https://linux.do/)
-
----
-
-**⭐ 如果这个项目对您有帮助，请给个 Star 支持一下！**
-
-## 💖 如果对你有帮助
-
-<img src="docs/zywe_赞赏码.jpg" alt="zywe赞赏码" width="50%">
-
-[![Star History Chart](https://star-history.dera.page/svg?repos=zywe03/realm-xwPF&type=Date)](https://star-history.dera.page/#zywe03/realm-xwPF&Date)
