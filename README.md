@@ -21,7 +21,7 @@
 在 **Debian 11+** 或 **Ubuntu 22.04+** 的 root 终端执行。系统需使用 systemd 并已安装 curl。
 
 ```bash
-curl -q -fsSL --proto =https --proto-redir =https https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash
+curl -q -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash
 ```
 
 安装后运行 `dog` 打开菜单，选择 **8** 管理本机节点。**仅升级流量狗**用 `dog upgrade`，需要同时检查 233boy 用 `dog update`。
@@ -102,7 +102,7 @@ cancel - 取消当前输入
 也可在目标机的 root 终端安装。
 
 ```bash
-curl -q -fsSL --proto =https --proto-redir =https https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/xwPF.sh | bash -s install
+curl -q -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/xwPF.sh | bash -s install
 ```
 
 运行 `pf`，选择 **2 → 2** 添加转发规则。隧道、负载均衡、链路测试和离线安装见 [Realm 指南](docs/realm.md)。

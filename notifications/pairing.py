@@ -81,7 +81,7 @@ def begin(root, name, host, port):
         expires = int(time.time()) + TTL
         identity.rename(folder / 'identity')
         write(folder / 'pending.json', encode(dict(name=name, host=host, port=port, expires=expires)))
-    command = f"curl -q -fsSL --proto =https --proto-redir =https {INSTALL} | bash -s -- --join {expires} {key}"
+    command = f"curl -q -fsSL --proto '=https' --proto-redir '=https' {INSTALL} | bash -s -- --join {expires} {key}"
     return token, command
 
 

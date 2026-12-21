@@ -78,7 +78,7 @@
 ### 首次安装或从旧版迁移
 
 ```bash
-curl -q -fsSL --proto =https --proto-redir =https https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash
+curl -q -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash
 ```
 
 安装后执行 `dog`。主菜单 **8** 管理节点，**7 → 3** 配置 Telegram 私聊管理。原有管理员升级后可操作已登记设备、升级程序、增删节点及安装和管理 Realm，请预先核对授权。
@@ -89,7 +89,7 @@ curl -q -fsSL --proto =https --proto-redir =https https://raw.githubusercontent.
 - 只安装监控时使用下列命令。以后执行 `dog update --dog-only` 跳过 233boy。进入本机菜单 **6** 或 **8** 会检测并补装。
 
 ```bash
-curl -q -fsSL --proto =https --proto-redir =https https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash -s -- --dog-only
+curl -q -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash -s -- --dog-only
 ```
 
 ### 日常更新
