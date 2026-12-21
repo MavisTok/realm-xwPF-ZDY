@@ -94,21 +94,35 @@ class Security(unittest.TestCase):
                 self.send_response(302 if self.path.startswith('/redirect/') else 200)
                 if self.path.startswith('/redirect/'):
                     self.send_header('Location', '/unexpected')
+                payload = b'{"ok":true}'
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
                 self.end_headers()
-                self.wfile.write(b'{"ok":true}')
+                self.wfile.write(payload)
 
             def log_message(self, *args):
                 pass
 
         with tempfile.TemporaryDirectory() as folder:
-            cert, key = (str(Path(folder)/x) for x in ('cert.pem', 'key.pem'))
-            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                            '-keyout', key, '-out', cert, '-subj', '/CN=localhost',
-                            '-addext', 'subjectAltName=IP:127.0.0.1'], check=True, capture_output=True)
+            def openssl(*args):
+                subprocess.run(['openssl', *args], cwd=folder, check=True, capture_output=True)
+
+            # Use a private test CA and a distinct server certificate with an IP SAN.
+            openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                    '-keyout', 'ca.key', '-out', 'ca.pem', '-subj', '/CN=Dog Test CA',
+                    '-addext', 'basicConstraints=critical,CA:TRUE',
+                    '-addext', 'keyUsage=critical,keyCertSign,cRLSign')
+            openssl('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'server.key',
+                    '-out', 'server.csr', '-subj', '/CN=localhost')
+            (Path(folder)/'server.ext').write_text(
+                'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n'
+                'extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n')
+            openssl('x509', '-req', '-in', 'server.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key',
+                    '-set_serial', '2', '-days', '1', '-extfile', 'server.ext', '-out', 'server.pem')
             server = HTTPServer(('127.0.0.1', 0), Handler)
             self.addCleanup(server.server_close)
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.load_cert_chain(cert, key)
+            context.load_cert_chain(Path(folder)/'server.pem', Path(folder)/'server.key')
             server.socket = context.wrap_socket(server.socket, server_side=True)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             self.addCleanup(server.shutdown)
@@ -118,8 +132,9 @@ class Security(unittest.TestCase):
             def call(url, trusted=True):
                 env = dict(os.environ, NO_PROXY='*', no_proxy='*', CONFIG_DIR=folder, BODY=body)
                 if trusted:
-                    env['CURL_CA_BUNDLE'] = cert
+                    env['CURL_CA_BUNDLE'] = str(Path(folder)/'ca.pem')
                 return subprocess.run(['bash', '-c', 'set -eu; source notifications/telegram-http.sh; '
+                                       'curl() { command curl "$@" --show-error; }; '
                                        'tg_http "$1" 123:test sendMessage 4 -d chat_id=1 --data-urlencode "text=$BODY"',
                                        'test', url], env=env, cwd=ROOT, capture_output=True, timeout=8)
 
@@ -129,7 +144,9 @@ class Security(unittest.TestCase):
             (Path(folder)/'.allow-private-proxy').mkdir()
             self.assertNotEqual(call(host, False).returncode, 0)
             self.assertFalse(received)
-            self.assertTrue(json.loads(call(host).stdout)['ok'])
+            response = call(host)
+            self.assertEqual(response.returncode, 0, response.stderr.decode(errors='replace'))
+            self.assertTrue(json.loads(response.stdout)['ok'])
             path, data = received[0]
             self.assertEqual(path, '/bot123:test/sendMessage')
             self.assertEqual(data['text'], [body])
