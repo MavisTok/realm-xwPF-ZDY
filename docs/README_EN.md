@@ -4,17 +4,13 @@
 
 ---
 
-> 🚀 **Network Forwarding Management Script** — Tracks every feature of the latest official Realm release, network link testing, Port Traffic Dog, stays true to a minimalist core, visual rule management for maximum efficiency, built entirely with shell scripts
+> 🚀 **Network Forwarding Management Script** — Tracks every feature of the latest official Realm release, network link testing, Port Traffic Dog, stays true to a minimalist core, visual rule management for maximum efficiency, built with Bash and Python
 
 ## Port Traffic Dog
 
-Run as root on a systemd host with Debian 11+ or Ubuntu 22.04+.
+On a Debian 11+ or Ubuntu 22.04+ systemd host, verify the SHA256 of `port-traffic-dog.tar.gz` against a trusted independent source before unpacking it in a fresh root-owned directory. As root, run `bash ./install.sh --local --dog-only` there. Omit `--dog-only` to include 233boy and sing-box if missing.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash
-```
-
-Run `dog` to open the menu and `dog update` to pull the latest code from this repository. The installer checks for 233boy and sing-box on amd64 and arm64. A new installation starts without inbound listeners. Use `bash -s -- --dog-only` in place of `bash` to skip these components.
+Use `dog update --release "$TAG" "$DOG_SHA256" --dog-only` to select a published version and a trusted archive digest. Menu and Telegram upgrades require a local root-owned `0600` file at `/etc/port-traffic-dog/release.pin` containing the release tag, a space, the lowercase SHA256 digest and a newline. See the [migration guide](security.md).
 
 ## Script Interface Preview
 
@@ -89,62 +85,7 @@ Completed: 2025-08-28 20:12:29 | Source: https://github.com/zywe03/realm-xwPF
 
 ## Quick Start
 
-### One-Click Install
-
-```bash
-wget -qO- https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/xwPF.sh | sudo bash -s install
-```
-
-## Offline Installation (No Internet Access)
-
-<details>
-<summary>Click to expand offline installation method</summary>
-
-For servers with absolutely no network connectivity.
-
-**1. Download the following files on a machine that does have internet access**
-
-- **Main script**: [xwPF.sh](https://github.com/MavisTok/realm-xwPF-ZDY/raw/main/xwPF.sh)
-- **Module files** (all required): https://github.com/MavisTok/realm-xwPF-ZDY/tree/main/lib
-
-- **Realm binary** (pick the one matching your architecture):
-
-| Architecture | Typical Systems | Download Link | Detection |
-|---|---|---|---|
-| x86_64 | Standard 64-bit servers | [realm-x86_64-unknown-linux-gnu.tar.gz](https://github.com/zhboner/realm/releases/latest) | `uname -m` → `x86_64` |
-| aarch64 | ARM64 servers | [realm-aarch64-unknown-linux-gnu.tar.gz](https://github.com/zhboner/realm/releases/latest) | `uname -m` → `aarch64` |
-| armv7 | ARM32 (e.g. Raspberry Pi) | [realm-armv7-unknown-linux-gnueabihf.tar.gz](https://github.com/zhboner/realm/releases/latest) | `uname -m` → `armv7l` / `armv6l` |
-
-**2. Place the files on the target server**
-
-```
-/usr/local/bin/            ← Script install directory (fixed path)
-├── xwPF.sh                ← Main script
-└── lib/                   ← Create this subdirectory
-    ├── core.sh
-    ├── rules.sh
-    ├── server.sh
-    ├── realm.sh
-    └── ui.sh
-
-~/                         ← Put the Realm tarball anywhere else
-└── realm-xxx.tar.gz
-```
-
-**3. Run the offline installation**
-
-```bash
-chmod +x /usr/local/bin/xwPF.sh
-ln -sf /usr/local/bin/xwPF.sh /usr/local/bin/pf
-bash /usr/local/bin/xwPF.sh
-```
-
-Select **1. Install & Configure**, then:
-1. When prompted **Update script? (y/N):** → Press Enter to skip (cannot update offline)
-2. When prompted **Enter full path for offline Realm installation (press Enter to download automatically):** → Provide the full path to the Realm tarball
-
-</details>
-
+Verify and unpack the complete release or `xwPF.tar.gz` in a fresh root-owned directory. As root, run `bash ./xwPF.sh install` from that directory. To use a local Realm archive, preinstall dependencies and supply the official tarball matching the version and architecture pinned in `lib/core.sh` when prompted.
 
 ## ✨ Core Features
 

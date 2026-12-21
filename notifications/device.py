@@ -25,7 +25,7 @@ DOG = node.DOG
 NAME = r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,23}'
 HOST = r'[a-zA-Z0-9][a-zA-Z0-9._:-]{0,252}'
 DIGEST = r'[0-9a-f]{64}'
-USAGE = 'dog device list | add <名称> <SSH 主机或别名> [端口] | check <名称> | remove <名称> | unjoin <授权编号>'
+USAGE = 'dog device list | add <名称> <SSH 主机> [端口] | check <名称> | remove <名称> | unjoin <授权编号>'
 ERROR = '请求失败，请检查目标机服务、配置及版本。若刚才确认了操作，请先刷新核对结果。'
 
 
@@ -147,10 +147,10 @@ def call(device, action, args=None, expected='preview'):
             ipaddress.IPv6Address(host)
         except ValueError:
             raise Refused('IPv6 地址无效，端口请单独填写。') from None
-        require('%' not in host, '请使用 SSH 别名。')
+        require('%' not in host, '不支持接口名。')
     else:
         require(re.fullmatch(HOST, host), 'SSH 主机无效。')
-    ssh = ['ssh', '-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oConnectTimeout=5',
+    ssh = ['ssh', '-F', '/dev/null', '-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oConnectTimeout=5',
            '-oClearAllForwardings=yes', '-oForwardAgent=no', '-oForwardX11=no', '-oControlPath=none',
            '-oUpdateHostKeys=no', '-oPermitLocalCommand=no', '-oPreferredAuthentications=publickey',
            '-oPasswordAuthentication=no', '-oKbdInteractiveAuthentication=no', '-l', 'root']
@@ -259,12 +259,12 @@ def enroll(command, values):
             except ValueError:
                 require(len(host) <= 253 and not re.fullmatch(r'[0-9.]+', host) and
                         all(re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?', part)
-                            for part in host.split('.')), '请输入 IP、域名或 SSH 别名，不要填写账号和密码。')
+                            for part in host.split('.')), '请输入 IP、域名，不要填写账号和密码。')
             token, script = pairing.begin(DOG, name, host, port)
             return panel(f'➕ {name} · {host} · SSH {port or "默认端口"}\n'
-                         '新设备请在目标机 root 终端执行下方命令，安装或更新 dog、检查 233boy 并添加专用公钥。\n\n'
+                         '请在目标机 root 终端执行。使用 bash 命令时先备好校验过的 install.sh，使用 dog 命令时先安装流量狗。\n\n'
                          + script + '\n\n5 分钟内将终端输出的 DOG1. 整行发回这里，即确认添加。只复制自己目标机的配对码。\n'
-                         '已配置密钥和主机信任的设备，可跳过命令直接点下方按钮。',
+                         '推荐 DOG1 专用受限密钥。已有 SSH 授权没有强制命令隔离，可能授予完整 root 权限。',
                          [[['📋 复制接入命令', None, script]],
                           [['已有 SSH 授权，直接添加', 'fleet existing ' + token]],
                           [['取消接入', 'fleet abandon ' + token]]], 'receipt', token)

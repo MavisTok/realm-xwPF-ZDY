@@ -8,7 +8,7 @@ import re
 import secrets
 import subprocess
 import sys
-import tempfile
+import stat
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -19,7 +19,18 @@ BASE = Path('/opt/port-traffic-dog')
 BIN = Path('/usr/local/bin')
 UNIT = 'port-traffic-dog-maintenance.service'
 TASKS = {'upgrade': '升级流量狗', 'install-realm': '安装 Realm'}
-REALM_URL = 'https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/xwPF.sh'
+PIN = Path('/etc/port-traffic-dog/release.pin')
+
+
+def target():
+    require(PIN.exists(), '请先在目标机设置 /etc/port-traffic-dog/release.pin。')
+    info = PIN.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_gid == os.getegid()
+            and stat.S_IMODE(info.st_mode) == 0o600,
+            '发布目标须由本机管理员设置，权限 0600。')
+    pin = PIN.read_bytes().decode('ascii').removesuffix('\n')
+    require(re.fullmatch(r'v[0-9]+[.][0-9]+[.][0-9]+ [0-9a-f]{64}', pin), '发布目标格式无效。')
+    return pin
 
 
 def version():
@@ -33,7 +44,7 @@ def check_new_realm():
     # xwPF's interactive installer can replace an existing service or config.
     paths = [BIN / name for name in ('realm', 'pf', 'xwPF.sh')]
     paths += [BIN / 'lib' / (name + '.sh') for name in ('realm', 'rules', 'server', 'ui', 'core')]
-    paths += [Path('/etc/systemd/system/realm.service'), Path('/etc/init.d/realm')]
+    paths += [BIN / 'lib/safe_config.py', Path('/etc/systemd/system/realm.service'), Path('/etc/init.d/realm')]
     require(realm.status()['state'] == 'missing' and not (BIN/'lib').is_symlink()
             and not any(os.path.lexists(path) for path in paths)
             and not realm.ROOT.is_symlink() and (not realm.ROOT.exists() or not any(realm.ROOT.iterdir())),
@@ -41,13 +52,10 @@ def check_new_realm():
 
 
 def install_realm():
-    with tempfile.TemporaryDirectory() as tmp:
-        script = Path(tmp) / 'xwPF.sh'
-        subprocess.run(['curl', '-q', '-fsSL', '--proto', '=https', '--proto-redir', '=https',
-                        '--max-time', '60', REALM_URL, '-o', str(script)], check=True)
-        subprocess.run(['bash', '-n', str(script)], check=True)
-        check_new_realm()
-        subprocess.run(['bash', str(script), 'install'], cwd=tmp, stdin=subprocess.DEVNULL, check=True)
+    src = Path(__file__).resolve().parent.parent
+    script = src / 'xwPF.sh'
+    check_new_realm()
+    subprocess.run(['bash', str(script), 'install'], cwd=src, stdin=subprocess.DEVNULL, check=True)
     require(realm.status().get('standard') and (realm.ROOT/'config.json').is_file()
             and os.access(BIN/'realm', os.X_OK) and os.access(BIN/'pf', os.X_OK), 'Realm 安装未完成。')
     # An empty Realm instance exits immediately. Avoid systemd restart loops before the first rule.
@@ -86,15 +94,16 @@ def handle(action, expected):
         require(job.get('state') != 'running', '已有任务执行中，使用 /version 查看。')
         if action == 'install-realm':
             check_new_realm()
-        revision = hashlib.sha256(encode([action, installed, str((BASE/'current').resolve()), job.get('id')])).hexdigest()
+        pin = target() if action == 'upgrade' else ''
+        revision = hashlib.sha256(encode([action, pin, installed, str((BASE/'current').resolve()), job.get('id')])).hexdigest()
         if expected == 'preview':
-            summary = (f'当前 v{installed}，从 MavisTok/realm-xwPF-ZDY 的 main 更新流量狗。\n'
+            summary = (f'当前 v{installed}，从 MavisTok/realm-xwPF-ZDY 更新至 {pin}。\n'
                        '保留配置和设备登记，跳过 233boy 与 sing-box。' if action == 'upgrade' else
                        '从 MavisTok/realm-xwPF-ZDY 安装 xwPF 和 Realm，注册 systemd 服务。\n'
                        '完成后请添加规则并启动服务。')
             return dict(revision=revision, summary=summary)
         require(expected == revision, '版本或维护任务已变化，请重新确认。')
-        new = dict(id=secrets.token_hex(12), action=action, state='running', date=time.strftime('%F %T %Z'))
+        new = dict(id=secrets.token_hex(12), action=action, pin=pin, state='running', date=time.strftime('%F %T %Z'))
         write(BASE/'maintenance.json', encode(new))
         try:
             subprocess.run(['systemd-run', '--quiet', '--collect', '--unit=' + UNIT,
@@ -114,7 +123,8 @@ def worker(token):
     try:
         if job['action'] == 'upgrade':
             before = (BASE/'current').resolve()
-            subprocess.run([str(BIN/'dog'), 'upgrade'], check=True, stdin=subprocess.DEVNULL)
+            require(target() == job['pin'], '发布目标已变化。')
+            subprocess.run([str(BIN/'dog'), 'update', '--release', *job['pin'].split(), '--dog-only'], check=True, stdin=subprocess.DEVNULL)
             require((BASE/'current').resolve() != before, '活动版本未切换。')
             subprocess.run([str(BIN/'dog'), '--check-deps'], check=True)
             version()

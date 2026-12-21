@@ -10,7 +10,6 @@ create_nat_rules_for_ports() {
     IFS=',' read -ra LISTEN_PORT_ARRAY <<< "$listen_ports"
     IFS=',' read -ra REMOTE_PORT_ARRAY <<< "$remote_ports"
 
-    local listen_count=${#LISTEN_PORT_ARRAY[@]}
     local remote_count=${#REMOTE_PORT_ARRAY[@]}
 
     for i in "${!LISTEN_PORT_ARRAY[@]}"; do
@@ -27,7 +26,7 @@ create_nat_rules_for_ports() {
             fi
         fi
 
-        create_single_nat_rule "$listen_port" "$remote_port"
+        create_single_nat_rule "$listen_port" "$remote_port" || return 1
     done
 
     if [ ${#LISTEN_PORT_ARRAY[@]} -gt 1 ]; then
@@ -45,7 +44,6 @@ create_exit_rules_for_ports() {
     IFS=',' read -ra LISTEN_PORT_ARRAY <<< "$listen_ports"
     IFS=',' read -ra FORWARD_PORT_ARRAY <<< "$forward_ports"
 
-    local listen_count=${#LISTEN_PORT_ARRAY[@]}
     local forward_count=${#FORWARD_PORT_ARRAY[@]}
 
     for i in "${!LISTEN_PORT_ARRAY[@]}"; do
@@ -62,7 +60,7 @@ create_exit_rules_for_ports() {
             fi
         fi
 
-        create_single_exit_rule "$listen_port" "$forward_port"
+        create_single_exit_rule "$listen_port" "$forward_port" || return 1
     done
 
     if [ ${#LISTEN_PORT_ARRAY[@]} -gt 1 ]; then
@@ -74,41 +72,21 @@ create_single_nat_rule() {
     local listen_port="$1"
     local remote_port="$2"
 
-    local rule_id=$(generate_rule_id)
+    local rule_id
+    rule_id=$(generate_rule_id)
     local rule_file="${RULES_DIR}/rule-${rule_id}.conf"
     local rule_name="中转"
 
-    cat > "$rule_file" <<EOF
-RULE_ID=$rule_id
-RULE_NAME="$rule_name"
-RULE_ROLE="1"
-SECURITY_LEVEL="$SECURITY_LEVEL"
-LISTEN_PORT="$listen_port"
-LISTEN_IP="${NAT_LISTEN_IP:-::}"
-THROUGH_IP="$NAT_THROUGH_IP"
-REMOTE_HOST="$REMOTE_IP"
-REMOTE_PORT="$remote_port"
-TLS_SERVER_NAME="$TLS_SERVER_NAME"
-WS_PATH="$WS_PATH"
-WS_HOST="$WS_HOST"
-RULE_NOTE="$RULE_NOTE"
-ENABLED="true"
-CREATED_TIME="$(get_gmt8_time '+%Y-%m-%d %H:%M:%S')"
-
-BALANCE_MODE="off"
-TARGET_STATES=""
-WEIGHTS=""
-
-FAILOVER_ENABLED="false"
-HEALTH_CHECK_INTERVAL="4"
-FAILURE_THRESHOLD="2"
-SUCCESS_THRESHOLD="2"
-CONNECTION_TIMEOUT="3"
-
-MPTCP_MODE="off"
-PROXY_MODE="off"
-PROTOCOL="${PROTOCOL:-both}"
-EOF
+    write_rule "$rule_file" \
+        RULE_ID "$rule_id" RULE_NAME "$rule_name" RULE_ROLE "1" \
+        SECURITY_LEVEL "$SECURITY_LEVEL" LISTEN_PORT "$listen_port" LISTEN_IP "${NAT_LISTEN_IP:-::}" \
+        THROUGH_IP "$NAT_THROUGH_IP" REMOTE_HOST "$REMOTE_IP" REMOTE_PORT "$remote_port" \
+        TLS_SERVER_NAME "$TLS_SERVER_NAME" WS_PATH "$WS_PATH" WS_HOST "$WS_HOST" \
+        RULE_NOTE "$RULE_NOTE" ENABLED "true" CREATED_TIME "$(get_gmt8_time '+%Y-%m-%d %H:%M:%S')" \
+        BALANCE_MODE "off" TARGET_STATES "" WEIGHTS "" \
+        FAILOVER_ENABLED "false" HEALTH_CHECK_INTERVAL "4" FAILURE_THRESHOLD "2" \
+        SUCCESS_THRESHOLD "2" CONNECTION_TIMEOUT "3" MPTCP_MODE "off" \
+        PROXY_MODE "off" PROTOCOL "${PROTOCOL:-both}" || return 1
 
     echo -e "${GREEN}✓ 中转配置已创建 (ID: $rule_id) 端口: $listen_port->$REMOTE_IP:$remote_port${NC}"
 }
@@ -117,62 +95,42 @@ create_single_exit_rule() {
     local listen_port="$1"
     local forward_port="$2"
 
-    local rule_id=$(generate_rule_id)
+    local rule_id
+    rule_id=$(generate_rule_id)
     local rule_file="${RULES_DIR}/rule-${rule_id}.conf"
     local rule_name="服务端"
     local forward_target="$FORWARD_TARGET:$forward_port"
 
-    cat > "$rule_file" <<EOF
-RULE_ID=$rule_id
-RULE_NAME="$rule_name"
-RULE_ROLE="2"
-SECURITY_LEVEL="$SECURITY_LEVEL"
-LISTEN_PORT="$listen_port"
-FORWARD_TARGET="$forward_target"
-TLS_SERVER_NAME="$TLS_SERVER_NAME"
-WS_PATH="$WS_PATH"
-WS_HOST="$WS_HOST"
-RULE_NOTE="$RULE_NOTE"
-ENABLED="true"
-CREATED_TIME="$(get_gmt8_time '+%Y-%m-%d %H:%M:%S')"
-
-BALANCE_MODE="off"
-TARGET_STATES=""
-WEIGHTS=""
-
-FAILOVER_ENABLED="false"
-HEALTH_CHECK_INTERVAL="4"
-FAILURE_THRESHOLD="2"
-SUCCESS_THRESHOLD="2"
-CONNECTION_TIMEOUT="3"
-
-MPTCP_MODE="off"
-PROXY_MODE="off"
-PROTOCOL="${PROTOCOL:-both}"
-EOF
-
-    if [ "$SECURITY_LEVEL" = "tls_ca" ] || [ "$SECURITY_LEVEL" = "ws_tls_ca" ]; then
-        cat >> "$rule_file" <<EOF
-TLS_CERT_PATH="$TLS_CERT_PATH"
-TLS_KEY_PATH="$TLS_KEY_PATH"
-EOF
-    fi
+    write_rule "$rule_file" \
+        RULE_ID "$rule_id" RULE_NAME "$rule_name" RULE_ROLE "2" \
+        SECURITY_LEVEL "$SECURITY_LEVEL" LISTEN_PORT "$listen_port" FORWARD_TARGET "$forward_target" \
+        TLS_CERT_PATH "$TLS_CERT_PATH" TLS_KEY_PATH "$TLS_KEY_PATH" TLS_SERVER_NAME "$TLS_SERVER_NAME" \
+        WS_PATH "$WS_PATH" WS_HOST "$WS_HOST" RULE_NOTE "$RULE_NOTE" \
+        ENABLED "true" CREATED_TIME "$(get_gmt8_time '+%Y-%m-%d %H:%M:%S')" BALANCE_MODE "off" \
+        TARGET_STATES "" WEIGHTS "" FAILOVER_ENABLED "false" \
+        HEALTH_CHECK_INTERVAL "4" FAILURE_THRESHOLD "2" SUCCESS_THRESHOLD "2" \
+        CONNECTION_TIMEOUT "3" MPTCP_MODE "off" PROXY_MODE "off" \
+        PROTOCOL "${PROTOCOL:-both}" || return 1
 
     echo -e "${GREEN}✓ 服务端配置已创建 (ID: $rule_id) 端口: $listen_port->$forward_target${NC}"
 }
 
 # 内核版本检查，确保MPTCP功能可用性
 check_mptcp_support() {
-    local kernel_version=$(uname -r | cut -d. -f1,2)
-    local major=$(echo $kernel_version | cut -d. -f1)
-    local minor=$(echo $kernel_version | cut -d. -f2)
+    local kernel_version
+    kernel_version=$(uname -r | cut -d. -f1,2)
+    local major
+    major=$(echo "$kernel_version" | cut -d. -f1)
+    local minor
+    minor=$(echo "$kernel_version" | cut -d. -f2)
 
     if [ "$major" -lt 5 ] || ([ "$major" -eq 5 ] && [ "$minor" -le 6 ]); then
         return 1
     fi
 
     if [ -f "/proc/sys/net/mptcp/enabled" ]; then
-        local enabled=$(cat /proc/sys/net/mptcp/enabled 2>/dev/null)
+        local enabled
+        enabled=$(cat /proc/sys/net/mptcp/enabled 2>/dev/null)
         [ "$enabled" = "1" ]
     else
         return 1
@@ -250,10 +208,12 @@ EOF
 
 # 确保iproute2版本支持MPTCP功能
 upgrade_iproute2_for_mptcp() {
-    local current_version=$(/usr/bin/ip -V 2>/dev/null | grep -oP 'iproute2-\K[^,\s]+' || echo "unknown")
+    local current_version
+    current_version=$(/usr/bin/ip -V 2>/dev/null | grep -oP 'iproute2-\K[^,\s]+' || echo "unknown")
     echo -e "${BLUE}当前iproute2版本: $current_version${NC}"
 
-    local mptcp_help_output=$(/usr/bin/ip mptcp help 2>&1)
+    local mptcp_help_output
+    mptcp_help_output=$(/usr/bin/ip mptcp help 2>&1)
     if echo "$mptcp_help_output" | grep -q "endpoint\|limits"; then
         echo -e "${GREEN}✓ 当前版本已支持MPTCP${NC}"
         return 0
@@ -262,10 +222,10 @@ upgrade_iproute2_for_mptcp() {
     echo -e "${YELLOW}当前版本不支持MPTCP，开始升级...${NC}"
 
     echo -e "${BLUE}正在使用包管理器升级...${NC}"
-    local apt_output
-    apt_output=$(apt update 2>&1 && apt install -y iproute2 2>&1)
+    apt-get update -qq && apt-get install -y iproute2 || return 1
 
-    local mptcp_help_output=$(/usr/bin/ip mptcp help 2>&1)
+    local mptcp_help_output
+    mptcp_help_output=$(/usr/bin/ip mptcp help 2>&1)
     if [ $? -eq 0 ] && echo "$mptcp_help_output" | grep -q "endpoint\|limits"; then
         echo -e "${GREEN}✓ 升级成功，MPTCP现在可用${NC}"
         return 0
@@ -282,7 +242,8 @@ disable_mptcp() {
 
     echo -e "${YELLOW}步骤1: 清理MPTCP端点...${NC}"
     if /usr/bin/ip mptcp endpoint show >/dev/null 2>&1; then
-        local endpoints_output=$(/usr/bin/ip mptcp endpoint show 2>/dev/null)
+        local endpoints_output
+        endpoints_output=$(/usr/bin/ip mptcp endpoint show 2>/dev/null)
         if [ -n "$endpoints_output" ]; then
             /usr/bin/ip mptcp endpoint flush 2>/dev/null
             echo -e "${GREEN}✓ 已清理所有MPTCP端点${NC}"
@@ -368,14 +329,16 @@ get_network_interfaces_detailed() {
         local ipv4_info=""
         local ipv6_info=""
 
-        local ipv4_addrs=$(ip -4 addr show "$interface" 2>/dev/null | grep -oP 'inet \K[^/]+/[0-9]+' | head -1)
+        local ipv4_addrs
+        ipv4_addrs=$(ip -4 addr show "$interface" 2>/dev/null | grep -oP 'inet \K[^/]+/[0-9]+' | head -1)
         if [ -n "$ipv4_addrs" ]; then
             ipv4_info="$ipv4_addrs (IPv4)"
         else
             ipv4_info="未配置IPv4"
         fi
 
-        local ipv6_addrs=$(ip -6 addr show "$interface" 2>/dev/null | grep -oP 'inet6 \K[^/]+/[0-9]+' | grep -v '^fe80:' | head -1)
+        local ipv6_addrs
+        ipv6_addrs=$(ip -6 addr show "$interface" 2>/dev/null | grep -oP 'inet6 \K[^/]+/[0-9]+' | grep -v '^fe80:' | head -1)
         if [ -n "$ipv6_addrs" ]; then
             ipv6_info="$ipv6_addrs (IPv6)"
         else
@@ -394,7 +357,8 @@ get_network_interfaces_detailed() {
 }
 
 get_mptcp_endpoints_status() {
-    local endpoints_output=$(/usr/bin/ip mptcp endpoint show 2>/dev/null)
+    local endpoints_output
+    endpoints_output=$(/usr/bin/ip mptcp endpoint show 2>/dev/null)
     local endpoint_count=0
     local endpoints_info=""
 
@@ -402,9 +366,12 @@ get_mptcp_endpoints_status() {
         while IFS= read -r line; do
             if [ -n "$line" ]; then
                 endpoint_count=$((endpoint_count + 1))
-                local id=$(echo "$line" | grep -oP 'id \K[0-9]+' || echo "")
-                local addr=$(echo "$line" | grep -oP '^[^ ]+' || echo "")
-                local dev=$(echo "$line" | grep -oP 'dev \K[^ ]+' || echo "")
+                local id
+                id=$(echo "$line" | grep -oP 'id \K[0-9]+' || echo "")
+                local addr
+                addr=$(echo "$line" | grep -oP '^[^ ]+' || echo "")
+                local dev
+                dev=$(echo "$line" | grep -oP 'dev \K[^ ]+' || echo "")
                 # 解析MPTCP端点类型：脚本支持的三种模式
                 local flags=""
                 if echo "$line" | grep -q "subflow.*fullmesh"; then
@@ -435,7 +402,8 @@ get_mptcp_endpoints_status() {
 }
 
 get_mptcp_connections_stats() {
-    local ss_output=$(ss -M 2>/dev/null)
+    local ss_output
+    ss_output=$(ss -M 2>/dev/null)
     local mptcp_connections=0
     local subflows=0
 
@@ -443,7 +411,8 @@ get_mptcp_connections_stats() {
         mptcp_connections=$(echo "$ss_output" | grep -c ESTAB 2>/dev/null || true)
 
         # 统计子流数量 (总行数减1，最少为0)
-        local total_lines=$(echo "$ss_output" | wc -l)
+        local total_lines
+        total_lines=$(echo "$ss_output" | wc -l)
         subflows=$(( total_lines > 1 ? total_lines - 1 : 0 ))
     fi
 
@@ -455,9 +424,12 @@ get_mptcp_connections_stats() {
 }
 
 mptcp_handle_unsupported_state() {
-    local kernel_version=$(uname -r)
-    local kernel_major=$(echo $kernel_version | cut -d. -f1)
-    local kernel_minor=$(echo $kernel_version | cut -d. -f2)
+    local kernel_version
+    kernel_version=$(uname -r)
+    local kernel_major
+    kernel_major=$(echo "$kernel_version" | cut -d. -f1)
+    local kernel_minor
+    kernel_minor=$(echo "$kernel_version" | cut -d. -f2)
 
     echo -e "${RED}系统不支持MPTCP或未启用${NC}"
     echo ""
@@ -475,7 +447,8 @@ mptcp_handle_unsupported_state() {
     fi
 
     if [ -f "/proc/sys/net/mptcp/enabled" ]; then
-        local enabled=$(cat /proc/sys/net/mptcp/enabled 2>/dev/null)
+        local enabled
+        enabled=$(cat /proc/sys/net/mptcp/enabled 2>/dev/null)
         if [ "$enabled" = "1" ]; then
             echo -e "${GREEN}✓ MPTCP已启用${NC}(net.mptcp.enabled=$enabled)"
         else
@@ -486,16 +459,17 @@ mptcp_handle_unsupported_state() {
     fi
 
     echo ""
-    read -p "是否尝试启用MPTCP? [y/N]: " enable_choice
+    read -r -p "是否尝试启用MPTCP? [y/N]: " enable_choice
     if [[ "$enable_choice" =~ ^[Yy]$ ]]; then
         enable_mptcp
     fi
     echo ""
-    read -p "按回车键返回..."
+    read -r -p "按回车键返回..."
 }
 
 mptcp_check_and_persist_config() {
-    local current_status=$(cat /proc/sys/net/mptcp/enabled 2>/dev/null)
+    local current_status
+    current_status=$(cat /proc/sys/net/mptcp/enabled 2>/dev/null)
     local config_file="/etc/sysctl.d/90-enable-MPTCP.conf"
 
     echo -e "${GREEN}✓ 系统支持MPTCP${NC}(net.mptcp.enabled=$current_status)"
@@ -506,7 +480,7 @@ mptcp_check_and_persist_config() {
         else
             echo -e "${YELLOW}⚠ 系统已开启MPTCP${NC}(临时开启，重启后可能失效)"
             echo ""
-            read -p "是否保存为配置文件重启依旧生效？[y/N]: " save_config
+            read -r -p "是否保存为配置文件重启依旧生效？[y/N]: " save_config
             if [[ "$save_config" =~ ^[Yy]$ ]]; then
                 if echo "net.mptcp.enabled=1" > "$config_file" 2>/dev/null; then
                     echo -e "${GREEN}✓ MPTCP配置已保存: $config_file${NC}"
@@ -518,7 +492,7 @@ mptcp_check_and_persist_config() {
                         echo -e "${BLUE}手动应用配置: sysctl -p $config_file${NC}"
                     fi
                     echo ""
-                    read -p "按回车键刷新状态显示..."
+                    read -r -p "按回车键刷新状态显示..."
                     return 0
                 else
                     echo -e "${RED}✗ 保存MPTCP配置失败${NC}"
@@ -539,7 +513,8 @@ mptcp_display_dashboard() {
     echo ""
 
     get_mptcp_endpoints_status
-    local connections_stats=$(get_mptcp_connections_stats)
+    local connections_stats
+    connections_stats=$(get_mptcp_connections_stats)
     echo -e "${BLUE}MPTCP连接统计:${NC}"
     echo -e "  $connections_stats"
     echo ""
@@ -568,14 +543,14 @@ mptcp_management_menu() {
 
         if ! list_rules_with_info "mptcp"; then
             echo ""
-            read -p "按回车键返回..."
+            read -r -p "按回车键返回..."
             return
         fi
 
         echo ""
         echo -e "${RED}规则ID 0: 关闭系统MPTCP，回退普通TCP模式${NC}"
         echo -e "${BLUE}输入 add: 添加MPTCP端点 | del: 删除MPTCP端点 | look: 查看MPTCP详细状态${NC}"
-        read -p "请输入要配置的规则ID(多ID使用逗号,分隔，0为关闭系统MPTCP): " rule_input
+        read -r -p "请输入要配置的规则ID(多ID使用逗号,分隔，0为关闭系统MPTCP): " rule_input
         if [ -z "$rule_input" ]; then
             return
         fi
@@ -583,17 +558,17 @@ mptcp_management_menu() {
         case "$rule_input" in
             "add")
                 add_mptcp_endpoint_interactive
-                read -p "按回车键继续..."
+                read -r -p "按回车键继续..."
                 continue
                 ;;
             "del")
                 delete_mptcp_endpoint_interactive
-                read -p "按回车键继续..."
+                read -r -p "按回车键继续..."
                 continue
                 ;;
             "look")
                 show_mptcp_detailed_status
-                read -p "按回车键继续..."
+                read -r -p "按回车键继续..."
                 continue
                 ;;
         esac
@@ -601,11 +576,11 @@ mptcp_management_menu() {
         if [ "$rule_input" = "0" ]; then
             echo ""
             echo -e "${YELLOW}确认关闭系统MPTCP？这将影响所有MPTCP连接。${NC}"
-            read -p "继续? [y/N]: " confirm
+            read -r -p "继续? [y/N]: " confirm
             if [[ "$confirm" =~ ^[Yy]$ ]]; then
                 set_mptcp_mode "0" ""
             fi
-            read -p "按回车键继续..."
+            read -r -p "按回车键继续..."
             continue
         fi
 
@@ -617,7 +592,7 @@ mptcp_management_menu() {
         echo -e "${GREEN}4.${NC} 双向(发送+接收)"
         echo ""
 
-        read -p "请选择MPTCP模式 [1-4]: " mode_choice
+        read -r -p "请选择MPTCP模式 [1-4]: " mode_choice
         if [ -z "$mode_choice" ]; then
             continue
         fi
@@ -631,7 +606,7 @@ mptcp_management_menu() {
                 echo -e "${RED}无效的规则ID${NC}"
             fi
         fi
-        read -p "按回车键继续..."
+        read -r -p "按回车键继续..."
     done
 }
 
@@ -639,7 +614,8 @@ batch_set_mptcp_mode() {
     local rule_ids="$1"
     local mode_choice="$2"
 
-    local validation_result=$(validate_rule_ids "$rule_ids")
+    local validation_result
+    validation_result=$(validate_rule_ids "$rule_ids")
     IFS='|' read -r valid_count invalid_count valid_ids invalid_ids <<< "$validation_result"
 
     if [ "$invalid_count" -gt 0 ]; then
@@ -665,7 +641,7 @@ batch_set_mptcp_mode() {
     done
     echo ""
 
-    read -p "确认为以上 $valid_count 个规则设置MPTCP模式？(y/n): " confirm
+    read -r -p "确认为以上 $valid_count 个规则设置MPTCP模式？(y/n): " confirm
     if [[ "$confirm" =~ ^[Yy]$ ]]; then
         local success_count=0
         for id in "${valid_ids_array[@]}"; do
@@ -737,24 +713,16 @@ set_mptcp_mode() {
             ;;
     esac
 
-    local mode_display=$(get_mptcp_mode_display "$new_mode")
-    local mode_color=$(get_mptcp_mode_color "$new_mode")
+    local mode_display
+    mode_display=$(get_mptcp_mode_display "$new_mode")
+    local mode_color
+    mode_color=$(get_mptcp_mode_color "$new_mode")
 
     if [ "$batch_mode" != "batch" ]; then
         echo -e "${YELLOW}正在为规则 '$RULE_NAME' 设置MPTCP模式为: ${mode_color}$mode_display${NC}"
     fi
 
-    local temp_file="${rule_file}.tmp.$$"
-
-    if grep -q "^MPTCP_MODE=" "$rule_file"; then
-        grep -v "^MPTCP_MODE=" "$rule_file" > "$temp_file"
-        echo "MPTCP_MODE=\"$new_mode\"" >> "$temp_file"
-        mv "$temp_file" "$rule_file"
-    else
-        echo "MPTCP_MODE=\"$new_mode\"" >> "$rule_file"
-    fi
-
-    if [ $? -eq 0 ]; then
+    if edit_rule "$rule_file" MPTCP_MODE "$new_mode"; then
         if [ "$batch_mode" != "batch" ]; then
             echo -e "${GREEN}✓ MPTCP模式已更新为: ${mode_color}$mode_display${NC}"
         fi
@@ -779,8 +747,10 @@ mptcp_select_interface() {
     local interface_count=0
 
     for interface in $(ip link show | grep -E '^[0-9]+:' | cut -d: -f2 | tr -d ' ' | grep -v lo); do
-        local ipv4_addrs=$(ip -4 addr show "$interface" 2>/dev/null | grep -oP 'inet \K[^/]+' | tr '\n' ' ')
-        local ipv6_addrs=$(ip -6 addr show "$interface" 2>/dev/null | grep -oP 'inet6 \K[^/]+' | grep -v '^fe80:' | tr '\n' ' ')
+        local ipv4_addrs
+        ipv4_addrs=$(ip -4 addr show "$interface" 2>/dev/null | grep -oP 'inet \K[^/]+' | tr '\n' ' ')
+        local ipv6_addrs
+        ipv6_addrs=$(ip -6 addr show "$interface" 2>/dev/null | grep -oP 'inet6 \K[^/]+' | grep -v '^fe80:' | tr '\n' ' ')
 
         if [ -n "$ipv4_addrs" ] || [ -n "$ipv6_addrs" ]; then
             interface_count=$((interface_count + 1))
@@ -817,7 +787,7 @@ mptcp_select_interface() {
     echo "" >&2
 
     echo -n "请选择网卡 [1-$interface_count]: " >&2
-    read interface_choice
+    read -r interface_choice
     if [[ ! "$interface_choice" =~ ^[0-9]+$ ]] || [ "$interface_choice" -lt 1 ] || [ "$interface_choice" -gt $interface_count ]; then
         echo -e "${RED}无效的选择${NC}" >&2
         return 1
@@ -832,7 +802,8 @@ mptcp_select_ips() {
     local ip_display=()
     local ip_count=0
 
-    local ipv4_list=$(ip -4 addr show "$selected_interface" 2>/dev/null | grep -oP 'inet \K[^/]+')
+    local ipv4_list
+    ipv4_list=$(ip -4 addr show "$selected_interface" 2>/dev/null | grep -oP 'inet \K[^/]+')
     if [ -n "$ipv4_list" ]; then
         while IFS= read -r ip; do
             if [ -n "$ip" ]; then
@@ -843,7 +814,8 @@ mptcp_select_ips() {
         done <<< "$ipv4_list"
     fi
 
-    local ipv6_list=$(ip -6 addr show "$selected_interface" 2>/dev/null | grep -oP 'inet6 \K[^/]+' | grep -v '^fe80:')
+    local ipv6_list
+    ipv6_list=$(ip -6 addr show "$selected_interface" 2>/dev/null | grep -oP 'inet6 \K[^/]+' | grep -v '^fe80:')
     if [ -n "$ipv6_list" ]; then
         while IFS= read -r ip; do
             if [ -n "$ip" ]; then
@@ -866,7 +838,7 @@ mptcp_select_ips() {
     echo "" >&2
 
     echo -n "请选择IP地址(回车默认全选): " >&2
-    read ip_choice
+    read -r ip_choice
 
     if [ -z "$ip_choice" ]; then
         echo -e "${BLUE}已选择全部IP地址${NC}" >&2
@@ -896,7 +868,7 @@ mptcp_select_endpoint_type() {
     echo "" >&2
 
     echo -n "请选择端点类型(回车默认 1) [1-3]: " >&2
-    read type_choice
+    read -r type_choice
 
     if [ -z "$type_choice" ]; then
         type_choice="1"
@@ -921,7 +893,8 @@ mptcp_select_endpoint_type() {
 
 mptcp_select_endpoint_to_delete() {
     echo -e "${BLUE}当前MPTCP端点:${NC}" >&2
-    local endpoints_output=$(/usr/bin/ip mptcp endpoint show 2>/dev/null)
+    local endpoints_output
+    endpoints_output=$(/usr/bin/ip mptcp endpoint show 2>/dev/null)
 
     if [ -z "$endpoints_output" ]; then
         echo -e "${YELLOW}暂无MPTCP端点配置${NC}" >&2
@@ -936,9 +909,12 @@ mptcp_select_endpoint_to_delete() {
             endpoint_count=$((endpoint_count + 1))
             endpoints_list+=("$line")
 
-            local id=$(echo "$line" | grep -oP 'id \K[0-9]+' || echo "")
-            local addr=$(echo "$line" | grep -oP '^[^ ]+' || echo "")
-            local dev=$(echo "$line" | grep -oP 'dev \K[^ ]+' || echo "")
+            local id
+            id=$(echo "$line" | grep -oP 'id \K[0-9]+' || echo "")
+            local addr
+            addr=$(echo "$line" | grep -oP '^[^ ]+' || echo "")
+            local dev
+            dev=$(echo "$line" | grep -oP 'dev \K[^ ]+' || echo "")
             local flags=""
             if echo "$line" | grep -q "subflow.*fullmesh"; then
                 flags="[subflow fullmesh]"
@@ -961,7 +937,7 @@ mptcp_select_endpoint_to_delete() {
 
     echo "" >&2
     echo -n "请选择要删除的端点编号 [1-$endpoint_count]: " >&2
-    read choice
+    read -r choice
 
     if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt $endpoint_count ]; then
         echo -e "${RED}无效的选择${NC}" >&2
@@ -1018,7 +994,9 @@ add_mptcp_endpoint_interactive() {
         echo -e "${BLUE}执行命令: /usr/bin/ip mptcp endpoint add $ip_address dev $selected_interface $endpoint_type${NC}"
 
         local error_output
-        error_output=$(/usr/bin/ip mptcp endpoint add "$ip_address" dev "$selected_interface" $endpoint_type 2>&1)
+        local -a flags
+        read -ra flags <<< "$endpoint_type"
+        error_output=$(/usr/bin/ip mptcp endpoint add "$ip_address" dev "$selected_interface" "${flags[@]}" 2>&1)
         local exit_code=$?
 
         if [ $exit_code -eq 0 ]; then
@@ -1055,14 +1033,16 @@ delete_mptcp_endpoint_interactive() {
     selected_line=$(mptcp_select_endpoint_to_delete)
     if [ $? -ne 0 ]; then return 0; fi
 
-    local endpoint_id=$(echo "$selected_line" | grep -oP 'id \K[0-9]+' || echo "")
-    local endpoint_addr=$(echo "$selected_line" | grep -oP '^[^ ]+' || echo "")
+    local endpoint_id
+    endpoint_id=$(echo "$selected_line" | grep -oP 'id \K[0-9]+' || echo "")
+    local endpoint_addr
+    endpoint_addr=$(echo "$selected_line" | grep -oP '^[^ ]+' || echo "")
 
     echo ""
     echo -e "${YELLOW}确认删除MPTCP端点:${NC}"
     echo -e "  ID: $endpoint_id"
     echo -e "  地址: $endpoint_addr"
-    read -p "继续删除? [y/N]: " confirm
+    read -r -p "继续删除? [y/N]: " confirm
 
     if [[ "$confirm" =~ ^[Yy]$ ]]; then
         echo -e "${YELLOW}正在删除MPTCP端点...${NC}"
@@ -1086,7 +1066,8 @@ show_mptcp_detailed_status() {
     echo ""
 
     echo -e "${BLUE}系统MPTCP状态:${NC}"
-    local mptcp_enabled=$(cat /proc/sys/net/mptcp/enabled 2>/dev/null || echo "0")
+    local mptcp_enabled
+    mptcp_enabled=$(cat /proc/sys/net/mptcp/enabled 2>/dev/null || echo "0")
     if [ "$mptcp_enabled" = "1" ]; then
         echo -e "  ✓ MPTCP已启用 (net.mptcp.enabled=$mptcp_enabled)"
     else
@@ -1095,7 +1076,8 @@ show_mptcp_detailed_status() {
     echo ""
 
     echo -e "${BLUE}MPTCP连接限制:${NC}"
-    local limits_output=$(/usr/bin/ip mptcp limits show 2>/dev/null)
+    local limits_output
+    limits_output=$(/usr/bin/ip mptcp limits show 2>/dev/null)
     if [ -n "$limits_output" ]; then
         echo "  $limits_output"
     else
@@ -1111,12 +1093,14 @@ show_mptcp_detailed_status() {
     echo ""
 
     echo -e "${BLUE}MPTCP连接统计:${NC}"
-    local connections_stats=$(get_mptcp_connections_stats)
+    local connections_stats
+    connections_stats=$(get_mptcp_connections_stats)
     echo -e "  $connections_stats"
     echo ""
 
     echo -e "${BLUE}活跃MPTCP连接详情:${NC}"
-    local mptcp_connections=$(ss -M 2>/dev/null)
+    local mptcp_connections
+    mptcp_connections=$(ss -M 2>/dev/null)
     if [ -n "$mptcp_connections" ] && [ "$(echo "$mptcp_connections" | wc -l)" -gt 1 ]; then
         echo "$mptcp_connections"
     else
@@ -1137,7 +1121,7 @@ configure_nat_server() {
 
 echo -e "${BLUE}多端口使用,逗号分隔(回车随机端口)${NC}"
 while true; do
-    read -p "请输入本地监听端口 (客户端连接的端口，nat机需使用分配的端口): " NAT_LISTEN_PORT
+    read -r -p "请输入本地监听端口 (客户端连接的端口，nat机需使用分配的端口): " NAT_LISTEN_PORT
 
     if [[ -z "$NAT_LISTEN_PORT" ]]; then
         NAT_LISTEN_PORT=$((RANDOM % 64512 + 1024))
@@ -1152,11 +1136,9 @@ while true; do
 done
 
     # 检查是否为多端口
-    local is_multi_port=false
     local port_status=0
 
     if [[ "$NAT_LISTEN_PORT" == *","* ]]; then
-        is_multi_port=true
         echo -e "${BLUE}检测到多端口配置，跳过端口占用检测${NC}"
         port_status=0  # 多端口不检测占用
     else
@@ -1196,7 +1178,7 @@ done
         echo ""
 
         while true; do
-            read -p "自定义(指定)入口监听IP/网卡接口(客户端连接IP/网卡,回车默认全部监听 ::): " listen_ip_input
+            read -r -p "自定义(指定)入口监听IP/网卡接口(客户端连接IP/网卡,回车默认全部监听 ::): " listen_ip_input
 
             if [ -z "$listen_ip_input" ]; then
                 # 使用默认值：双栈监听
@@ -1223,7 +1205,7 @@ done
         echo ""
 
         while true; do
-            read -p "自定义(指定)出口IP/网卡接口(适用于多IP/网卡出口情况,回车默认全部监听 ::): " through_ip_input
+            read -r -p "自定义(指定)出口IP/网卡接口(适用于多IP/网卡出口情况,回车默认全部监听 ::): " through_ip_input
 
             if [ -z "$through_ip_input" ]; then
                 NAT_THROUGH_IP="::"
@@ -1254,7 +1236,7 @@ done
     echo ""
 
     while true; do
-        read -p "出口服务器的IP地址或域名: " REMOTE_IP
+        read -r -p "出口服务器的IP地址或域名: " REMOTE_IP
         if [ -n "$REMOTE_IP" ]; then
             if validate_ip "$REMOTE_IP" || [[ "$REMOTE_IP" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
                 break
@@ -1267,7 +1249,7 @@ done
     done
 
     while true; do
-        read -p "出口服务器的监听端口(多端口使用,逗号分隔): " REMOTE_PORT
+        read -r -p "出口服务器的监听端口(多端口使用,逗号分隔): " REMOTE_PORT
         if validate_ports "$REMOTE_PORT"; then
             break
         else
@@ -1285,7 +1267,7 @@ done
         echo -e "${GREEN}[3]${NC} 仅 UDP"
         echo ""
         while true; do
-            read -p "请输入选择(回车默认1) [1-3]: " proto_choice
+            read -r -p "请输入选择(回车默认1) [1-3]: " proto_choice
             [ -z "$proto_choice" ] && proto_choice="1"
             case "$proto_choice" in
                 1) PROTOCOL="both" ; echo -e "${GREEN}已选择: TCP+UDP 双栈${NC}"; break ;;
@@ -1322,7 +1304,7 @@ done
             echo -e "${YELLOW}确认域名和端口正确后，直接继续配置无需担心${NC}"
         fi
 
-        read -p "是否继续配置？(y/n): " continue_config
+        read -r -p "是否继续配置？(y/n): " continue_config
         if [[ ! "$continue_config" =~ ^[Yy]$ ]]; then
             echo "配置已取消"
             exit 1
@@ -1351,7 +1333,7 @@ done
     echo ""
 
     while true; do
-        read -p "请输入选择(回车默认1) [1-6]: " transport_choice
+        read -r -p "请输入选择(回车默认1) [1-6]: " transport_choice
         if [ -z "$transport_choice" ]; then
             transport_choice="1"
         fi
@@ -1366,14 +1348,14 @@ done
                 echo -e "${GREEN}已选择: WebSocket${NC}"
 
                 echo ""
-                read -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
+                read -r -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
                 if [ -z "$WS_HOST" ]; then
                     WS_HOST="$DEFAULT_SNI_DOMAIN"
                 fi
                 echo -e "${GREEN}WebSocket Host设置为: $WS_HOST${NC}"
 
                 echo ""
-                read -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
+                read -r -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
                 if [ -z "$WS_PATH" ]; then
                     WS_PATH="/ws"
                 fi
@@ -1385,7 +1367,7 @@ done
                 echo -e "${GREEN}已选择: TLS自签证书${NC}"
 
                 echo ""
-                read -p "请输入TLS服务器名称 (SNI) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
+                read -r -p "请输入TLS服务器名称 (SNI) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
                 if [ -z "$TLS_SERVER_NAME" ]; then
                     TLS_SERVER_NAME="$DEFAULT_SNI_DOMAIN"
                 fi
@@ -1397,7 +1379,7 @@ done
                 echo -e "${GREEN}已选择: TLS CA证书${NC}"
 
                 echo ""
-                read -p "请输入TLS服务器名称 (SNI) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
+                read -r -p "请输入TLS服务器名称 (SNI) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
                 if [ -z "$TLS_SERVER_NAME" ]; then
                     TLS_SERVER_NAME="$DEFAULT_SNI_DOMAIN"
                 fi
@@ -1410,20 +1392,20 @@ done
                 echo -e "${GREEN}已选择: TLS+WebSocket自签证书${NC}"
 
                 echo ""
-                read -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
+                read -r -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
                 if [ -z "$WS_HOST" ]; then
                     WS_HOST="$DEFAULT_SNI_DOMAIN"
                 fi
                 echo -e "${GREEN}WebSocket Host设置为: $WS_HOST${NC}"
 
                 echo ""
-                read -p "请输入TLS服务器名称 (SNI) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
+                read -r -p "请输入TLS服务器名称 (SNI) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
                 if [ -z "$TLS_SERVER_NAME" ]; then
                     TLS_SERVER_NAME="$DEFAULT_SNI_DOMAIN"
                 fi
                 echo -e "${GREEN}TLS服务器名称设置为: $TLS_SERVER_NAME${NC}"
 
-                read -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
+                read -r -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
                 if [ -z "$WS_PATH" ]; then
                     WS_PATH="/ws"
                 fi
@@ -1435,20 +1417,20 @@ done
                 echo -e "${GREEN}已选择: TLS+WebSocket CA证书${NC}"
 
                 echo ""
-                read -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
+                read -r -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
                 if [ -z "$WS_HOST" ]; then
                     WS_HOST="$DEFAULT_SNI_DOMAIN"
                 fi
                 echo -e "${GREEN}WebSocket Host设置为: $WS_HOST${NC}"
 
                 echo ""
-                read -p "请输入TLS服务器名称 (SNI) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
+                read -r -p "请输入TLS服务器名称 (SNI) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
                 if [ -z "$TLS_SERVER_NAME" ]; then
                     TLS_SERVER_NAME="$DEFAULT_SNI_DOMAIN"
                 fi
                 echo -e "${GREEN}TLS服务器名称设置为: $TLS_SERVER_NAME${NC}"
 
-                read -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
+                read -r -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
                 if [ -z "$WS_PATH" ]; then
                     WS_PATH="/ws"
                 fi
@@ -1468,7 +1450,7 @@ done
 
     # 检查是否有现有备注（端口复用情况）
     if [ -n "$RULE_NOTE" ]; then
-        read -p "请输入新的备注(回车使用现有备注$RULE_NOTE): " new_note
+        read -r -p "请输入新的备注(回车使用现有备注$RULE_NOTE): " new_note
         new_note=$(echo "$new_note" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | cut -c1-50)
         if [ -n "$new_note" ]; then
             RULE_NOTE="$new_note"
@@ -1477,7 +1459,7 @@ done
             echo -e "${GREEN}使用现有备注: $RULE_NOTE${NC}"
         fi
     else
-        read -p "请输入当前规则备注(可选，直接回车跳过): " RULE_NOTE
+        read -r -p "请输入当前规则备注(可选，直接回车跳过): " RULE_NOTE
         # 去除前后空格并限制长度
         RULE_NOTE=$(echo "$RULE_NOTE" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | cut -c1-50)
         if [ -n "$RULE_NOTE" ]; then
@@ -1496,8 +1478,10 @@ configure_exit_server() {
     echo ""
 
     echo "正在获取本机公网IP..."
-    local ipv4=$(get_public_ip "ipv4")
-    local ipv6=$(get_public_ip "ipv6")
+    local ipv4
+    ipv4=$(get_public_ip "ipv4")
+    local ipv6
+    ipv6=$(get_public_ip "ipv6")
 
     if [ -n "$ipv4" ]; then
         echo -e "${GREEN}本机IPv4地址: $ipv4${NC}"
@@ -1513,7 +1497,7 @@ configure_exit_server() {
 
     echo -e "${BLUE}多端口使用,逗号分隔${NC}"
     while true; do
-        read -p "请输入监听端口 (等待中转服务器连接的端口，NAT VPS需使用商家分配的端口): " EXIT_LISTEN_PORT
+        read -r -p "请输入监听端口 (等待中转服务器连接的端口，NAT VPS需使用商家分配的端口): " EXIT_LISTEN_PORT
         if validate_ports "$EXIT_LISTEN_PORT"; then
             echo -e "${GREEN}监听端口设置为: $EXIT_LISTEN_PORT${NC}"
             break
@@ -1522,10 +1506,8 @@ configure_exit_server() {
         fi
     done
 
-    local is_multi_port=false
 
     if [[ "$EXIT_LISTEN_PORT" == *","* ]]; then
-        is_multi_port=true
         echo -e "${BLUE}检测到多端口配置，跳过端口占用检测${NC}"
     else
 
@@ -1543,7 +1525,7 @@ configure_exit_server() {
 
     # 转发目标地址配置
     while true; do
-        read -p "转发目标IP地址(默认:127.0.0.1): " input_target
+        read -r -p "转发目标IP地址(默认:127.0.0.1): " input_target
         if [ -z "$input_target" ]; then
             input_target="127.0.0.1"
         fi
@@ -1562,7 +1544,7 @@ configure_exit_server() {
     # 转发目标端口配置
     local forward_port
     while true; do
-        read -p "转发目标业务端口(多端口使用,逗号分隔): " forward_port
+        read -r -p "转发目标业务端口(多端口使用,逗号分隔): " forward_port
         if validate_ports "$forward_port"; then
             echo -e "${GREEN}转发端口设置为: $forward_port${NC}"
             break
@@ -1621,7 +1603,7 @@ configure_exit_server() {
             echo -e "${YELLOW}DDNS域名无法进行连通性测试${NC}"
         fi
 
-        read -p "是否继续配置？(y/n): " continue_config
+        read -r -p "是否继续配置？(y/n): " continue_config
         if [[ ! "$continue_config" =~ ^[Yy]$ ]]; then
             echo "配置已取消"
             exit 1
@@ -1639,7 +1621,7 @@ configure_exit_server() {
     echo -e "${GREEN}[3]${NC} 仅 UDP"
     echo ""
     while true; do
-        read -p "请输入选择(回车默认1) [1-3]: " proto_choice
+        read -r -p "请输入选择(回车默认1) [1-3]: " proto_choice
         [ -z "$proto_choice" ] && proto_choice="1"
         case "$proto_choice" in
             1) PROTOCOL="both" ; echo -e "${GREEN}已选择: TCP+UDP 双栈${NC}"; break ;;
@@ -1666,7 +1648,7 @@ configure_exit_server() {
     echo ""
 
     while true; do
-        read -p "请输入选择(回车默认1) [1-6]: " transport_choice
+        read -r -p "请输入选择(回车默认1) [1-6]: " transport_choice
         if [ -z "$transport_choice" ]; then
             transport_choice="1"
         fi
@@ -1681,14 +1663,14 @@ configure_exit_server() {
                 echo -e "${GREEN}已选择: WebSocket${NC}"
 
                 echo ""
-                read -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
+                read -r -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
                 if [ -z "$WS_HOST" ]; then
                     WS_HOST="$DEFAULT_SNI_DOMAIN"
                 fi
                 echo -e "${GREEN}WebSocket Host设置为: $WS_HOST${NC}"
 
                 echo ""
-                read -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
+                read -r -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
                 if [ -z "$WS_PATH" ]; then
                     WS_PATH="/ws"
                 fi
@@ -1700,7 +1682,7 @@ configure_exit_server() {
                 echo -e "${GREEN}已选择: TLS自签证书${NC}"
 
                 echo ""
-                read -p "请输入TLS服务器名称 (servername/CN) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
+                read -r -p "请输入TLS服务器名称 (servername/CN) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
                 if [ -z "$TLS_SERVER_NAME" ]; then
                     TLS_SERVER_NAME="$DEFAULT_SNI_DOMAIN"
                 fi
@@ -1713,7 +1695,7 @@ configure_exit_server() {
 
                 echo ""
                 while true; do
-                    read -p "请输入证书文件路径: " TLS_CERT_PATH
+                    read -r -p "请输入证书文件路径: " TLS_CERT_PATH
                     if [ -f "$TLS_CERT_PATH" ]; then
                         break
                     else
@@ -1722,7 +1704,7 @@ configure_exit_server() {
                 done
 
                 while true; do
-                    read -p "请输入私钥文件路径: " TLS_KEY_PATH
+                    read -r -p "请输入私钥文件路径: " TLS_KEY_PATH
                     if [ -f "$TLS_KEY_PATH" ]; then
                         break
                     else
@@ -1738,20 +1720,20 @@ configure_exit_server() {
                 echo -e "${GREEN}已选择: TLS+WebSocket自签证书${NC}"
 
                 echo ""
-                read -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
+                read -r -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
                 if [ -z "$WS_HOST" ]; then
                     WS_HOST="$DEFAULT_SNI_DOMAIN"
                 fi
                 echo -e "${GREEN}WebSocket Host设置为: $WS_HOST${NC}"
 
                 echo ""
-                read -p "请输入TLS服务器名称 (servername/CN) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
+                read -r -p "请输入TLS服务器名称 (servername/CN) [默认$DEFAULT_SNI_DOMAIN]: " TLS_SERVER_NAME
                 if [ -z "$TLS_SERVER_NAME" ]; then
                     TLS_SERVER_NAME="$DEFAULT_SNI_DOMAIN"
                 fi
                 echo -e "${GREEN}TLS服务器名称设置为: $TLS_SERVER_NAME${NC}"
 
-                read -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
+                read -r -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
                 if [ -z "$WS_PATH" ]; then
                     WS_PATH="/ws"
                 fi
@@ -1763,7 +1745,7 @@ configure_exit_server() {
                 echo -e "${GREEN}已选择: TLS+WebSocket CA证书${NC}"
 
                 echo ""
-                read -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
+                read -r -p "请输入WebSocket Host [默认: $DEFAULT_SNI_DOMAIN]: " WS_HOST
                 if [ -z "$WS_HOST" ]; then
                     WS_HOST="$DEFAULT_SNI_DOMAIN"
                 fi
@@ -1771,7 +1753,7 @@ configure_exit_server() {
 
                 echo ""
                 while true; do
-                    read -p "请输入证书文件路径: " TLS_CERT_PATH
+                    read -r -p "请输入证书文件路径: " TLS_CERT_PATH
                     if [ -f "$TLS_CERT_PATH" ]; then
                         break
                     else
@@ -1780,7 +1762,7 @@ configure_exit_server() {
                 done
 
                 while true; do
-                    read -p "请输入私钥文件路径: " TLS_KEY_PATH
+                    read -r -p "请输入私钥文件路径: " TLS_KEY_PATH
                     if [ -f "$TLS_KEY_PATH" ]; then
                         break
                     else
@@ -1788,7 +1770,7 @@ configure_exit_server() {
                     fi
                 done
 
-                read -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
+                read -r -p "请输入WebSocket路径 [默认: /ws]: " WS_PATH
                 if [ -z "$WS_PATH" ]; then
                     WS_PATH="/ws"
                 fi
@@ -1806,7 +1788,7 @@ configure_exit_server() {
     echo ""
     echo -e "${BLUE}=== 规则备注配置 ===${NC}"
 
-    read -p "请输入当前规则备注(可选，直接回车跳过): " RULE_NOTE
+    read -r -p "请输入当前规则备注(可选，直接回车跳过): " RULE_NOTE
     # 去除前后空格并限制长度
     RULE_NOTE=$(echo "$RULE_NOTE" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | cut -c1-50)
     if [ -n "$RULE_NOTE" ]; then

@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# shellcheck source=notifications/telegram-http.sh
+source "$(dirname "${BASH_SOURCE[0]}")/telegram-http.sh" || return 1
+
 # 网络参数：防止重复source时的readonly冲突
 if [[ -z "${WEBHOOK_MAX_RETRIES:-}" ]]; then
     readonly WEBHOOK_MAX_RETRIES=2
@@ -10,7 +13,8 @@ fi
 # 各平台text消息的payload构造与成功响应判断字段不同，集中在这里分派
 
 webhook_is_enabled() {
-    local enabled=$(jq -r '.notifications.webhook.enabled // false' "$CONFIG_FILE")
+    local enabled
+    enabled=$(jq -r '.notifications.webhook.enabled // false' "$CONFIG_FILE")
     [ "$enabled" = "true" ]
 }
 
@@ -38,20 +42,24 @@ webhook_is_success() {
     case "$platform" in
         feishu)
             # 飞书成功响应同时含 code:0 与 StatusCode:0（后者为兼容存量逻辑的冗余字段），两者择一即可
-            echo "$response" | grep -qE '"code":0|"StatusCode":0'
+            jq -e '.code == 0 or .StatusCode == 0' >/dev/null 2>&1 <<< "$response"
             ;;
         wecom|dingtalk|*)
             # 企业微信/钉钉成功返回 errcode:0
-            echo "$response" | grep -q '"errcode":0'
+            jq -e '.errcode == 0' >/dev/null 2>&1 <<< "$response"
             ;;
     esac
 }
 
 send_webhook_message() {
+    [[ ! -e $CONFIG_DIR/.remote-locked && ! -L $CONFIG_DIR/.remote-locked ]] || return 1
+    local connect response LC_ALL=C
     local message="$1"
 
-    local webhook_url=$(jq -r '.notifications.webhook.webhook_url // ""' "$CONFIG_FILE" 2>/dev/null || echo "")
-    local platform=$(jq -r '.notifications.webhook.platform // "wecom"' "$CONFIG_FILE" 2>/dev/null || echo "wecom")
+    local webhook_url
+    webhook_url=$(jq -r '.notifications.webhook.webhook_url // ""' "$CONFIG_FILE" 2>/dev/null || echo "")
+    local platform
+    platform=$(jq -r '.notifications.webhook.platform // "wecom"' "$CONFIG_FILE" 2>/dev/null || echo "wecom")
 
     if [ -z "$webhook_url" ]; then
         log_notification "Webhook地址未配置"
@@ -59,7 +67,8 @@ send_webhook_message() {
     fi
 
     # jq 构造 payload：保证 JSON 合法，反斜杠/引号/换行均被正确转义
-    local json_data=$(webhook_build_payload "$platform" "$message")
+    local json_data
+    json_data=$(webhook_build_payload "$platform" "$message")
     if [ -z "$json_data" ]; then
         log_notification "Webhook payload构造失败"
         return 1
@@ -68,13 +77,16 @@ send_webhook_message() {
     local retry_count=0
 
     # 重试机制；curl -d @- 从stdin读 payload，避免命令行参数过长被截断
-    while [ $retry_count -le $WEBHOOK_MAX_RETRIES ]; do
-        local response=$(printf '%s' "$json_data" | curl -s --connect-timeout $WEBHOOK_CONNECT_TIMEOUT --max-time $WEBHOOK_MAX_TIMEOUT \
-            -H "Content-Type: application/json" \
-            -d @- \
-            "$webhook_url" 2>/dev/null)
-
-        if webhook_is_success "$platform" "$response"; then
+    while [ $retry_count -le "$WEBHOOK_MAX_RETRIES" ]; do
+        [[ ! -e $CONFIG_DIR/.remote-locked && ! -L $CONFIG_DIR/.remote-locked ]] || return 1
+        connect=$(dog_destination webhook "$webhook_url") || return 1
+        if response=$(set -o pipefail
+            curl -q -fs --globoff --noproxy '*' --connect-to "$connect" \
+                --proto '=https' --proto-redir '=https' --tlsv1.2 --max-filesize 1048576 \
+                --connect-timeout "$WEBHOOK_CONNECT_TIMEOUT" --max-time "$WEBHOOK_MAX_TIMEOUT" \
+                -H 'Content-Type: application/json' --config <(printf 'url = "%s"\n' "$webhook_url") \
+                --data-binary @- <<< "$json_data" 2>/dev/null | head -c 1048577
+        ) && (( ${#response} <= 1048576 )) && webhook_is_success "$platform" "$response"; then
             if [ $retry_count -gt 0 ]; then
                 log_notification "Webhook消息发送成功 (重试第${retry_count}次后成功)"
             else
@@ -84,7 +96,7 @@ send_webhook_message() {
         fi
 
         retry_count=$((retry_count + 1))
-        if [ $retry_count -le $WEBHOOK_MAX_RETRIES ]; then
+        if [ $retry_count -le "$WEBHOOK_MAX_RETRIES" ]; then
             sleep 2  # 避免频繁请求被限流
         fi
     done
@@ -95,14 +107,17 @@ send_webhook_message() {
 
 # 标准通知接口：主脚本通过此函数调用Webhook通知
 webhook_send_status_notification() {
-    local status_enabled=$(jq -r '.notifications.webhook.status_notifications.enabled // false' "$CONFIG_FILE")
+    local status_enabled
+    status_enabled=$(jq -r '.notifications.webhook.status_notifications.enabled // false' "$CONFIG_FILE")
     if [ "$status_enabled" != "true" ]; then
         log_notification "Webhook状态通知未启用"
         return 1
     fi
 
-    local server_name=$(jq -r '.notifications.webhook.server_name // ""' "$CONFIG_FILE" 2>/dev/null || echo "$(hostname)")
-    local message=$(format_text_status_message "$server_name")
+    local server_name
+    server_name=$(jq -r '.notifications.webhook.server_name // ""' "$CONFIG_FILE" 2>/dev/null || echo "$(hostname)")
+    local message
+    message=$(format_text_status_message "$server_name")
     if send_webhook_message "$message"; then
         log_notification "Webhook状态通知发送成功"
         return 0
@@ -141,9 +156,12 @@ webhook_test() {
 
 webhook_configure() {
     while true; do
-        local status_notifications_enabled=$(jq -r '.notifications.webhook.status_notifications.enabled // false' "$CONFIG_FILE")
-        local webhook_url=$(jq -r '.notifications.webhook.webhook_url // ""' "$CONFIG_FILE")
-        local platform=$(jq -r '.notifications.webhook.platform // "wecom"' "$CONFIG_FILE")
+        local status_notifications_enabled
+        status_notifications_enabled=$(jq -r '.notifications.webhook.status_notifications.enabled // false' "$CONFIG_FILE")
+        local webhook_url
+        webhook_url=$(jq -r '.notifications.webhook.webhook_url // ""' "$CONFIG_FILE")
+        local platform
+        platform=$(jq -r '.notifications.webhook.platform // "wecom"' "$CONFIG_FILE")
 
         local config_status="[未配置]"
         if [ -n "$webhook_url" ] && [ "$webhook_url" != "" ] && [ "$webhook_url" != "null" ]; then
@@ -155,7 +173,8 @@ webhook_configure() {
             enable_status="[开启]"
         fi
 
-        local status_interval=$(jq -r '.notifications.webhook.status_notifications.interval' "$CONFIG_FILE")
+        local status_interval
+        status_interval=$(jq -r '.notifications.webhook.status_notifications.interval' "$CONFIG_FILE")
 
         echo -e "${BLUE}=== Webhook通知配置 ===${NC}"
         local interval_display="未设置"
@@ -170,7 +189,7 @@ webhook_configure() {
         echo "4. 查看通知日志"
         echo "0. 返回上级菜单"
         echo
-        read -p "请选择操作 [0-4]: " choice
+        read -r -p "请选择操作 [0-4]: " choice
 
         case $choice in
             1) webhook_configure_webhook ;;
@@ -194,14 +213,15 @@ webhook_configure_webhook() {
     echo -e "${YELLOW}注意：请妥善保管Webhook地址，避免泄露！${NC}"
     echo
 
-    local current_webhook=$(jq -r '.notifications.webhook.webhook_url' "$CONFIG_FILE")
-    local current_server_name=$(jq -r '.notifications.webhook.server_name' "$CONFIG_FILE")
-    local current_platform=$(jq -r '.notifications.webhook.platform // "wecom"' "$CONFIG_FILE")
+    local current_webhook
+    current_webhook=$(jq -r '.notifications.webhook.webhook_url' "$CONFIG_FILE")
+    local current_server_name
+    current_server_name=$(jq -r '.notifications.webhook.server_name' "$CONFIG_FILE")
+    local current_platform
+    current_platform=$(jq -r '.notifications.webhook.platform // "wecom"' "$CONFIG_FILE")
 
     if [ "$current_webhook" != "" ] && [ "$current_webhook" != "null" ]; then
-        # 安全显示：隐藏URL中间部分防止泄露
-        local masked_webhook="${current_webhook:0:50}...${current_webhook: -20}"
-        echo -e "${GREEN}当前Webhook: $masked_webhook${NC}"
+        echo '当前 Webhook 已配置'
     fi
     if [ "$current_server_name" != "" ] && [ "$current_server_name" != "null" ]; then
         echo -e "${GREEN}当前服务器名: $current_server_name${NC}"
@@ -213,7 +233,7 @@ webhook_configure_webhook() {
     echo "请选择群机器人平台:"
     echo "1. 企业微信  2. 飞书  3. 钉钉"
     local platform_choice
-    read -p "请选择(回车默认企业微信) [1-3]: " platform_choice
+    read -r -p "请选择(回车默认企业微信) [1-3]: " platform_choice
     case $platform_choice in
         1|"") platform="wecom" ;;
         2) platform="feishu" ;;
@@ -221,7 +241,8 @@ webhook_configure_webhook() {
         *) echo -e "${RED}无效选择${NC}"; sleep 1; webhook_configure_webhook; return ;;
     esac
 
-    read -p "请输入Webhook URL: " webhook_url
+    read -rs -p "请输入Webhook URL: " webhook_url
+    echo
     if [ -z "$webhook_url" ]; then
         echo -e "${RED}Webhook URL不能为空${NC}"
         sleep 2
@@ -229,15 +250,15 @@ webhook_configure_webhook() {
         return
     fi
 
-    # 验证Webhook URL格式：放开域名限制，只校验 https 前缀，兼容企业微信/飞书/钉钉及自建反代
-    if ! [[ "$webhook_url" =~ ^https://[^[:space:]]+$ ]]; then
-        echo -e "${RED}Webhook URL格式错误，必须以 https:// 开头${NC}"
+    if ! dog_destination webhook "$webhook_url" >/dev/null; then
+        echo '需要可解析的 HTTPS 公网地址，请检查 URL 与出口策略。'
         sleep 3
         webhook_configure_webhook
         return
     fi
 
-    local default_server_name=$(hostname)
+    local default_server_name
+    default_server_name=$(hostname)
     read -r -p "请输入服务器名称 (回车默认: $default_server_name): " server_name
     if [ -z "$server_name" ]; then
         server_name="$default_server_name"
@@ -248,13 +269,13 @@ webhook_configure_webhook() {
     interval=$(select_notification_interval)
 
     # 值经 --arg 传入：server_name 等自由文本里的引号会破坏 jq 表达式
-    if ! update_config --arg platform "$platform" --arg url "$webhook_url" --arg name "$server_name" --arg interval "$interval" \
+    if ! update_config --arg platform "$platform" --rawfile url /dev/fd/6 --arg name "$server_name" --arg interval "$interval" \
         ".notifications.webhook.platform = \$platform |
         .notifications.webhook.webhook_url = \$url |
         .notifications.webhook.server_name = \$name |
         .notifications.webhook.enabled = true |
         .notifications.webhook.status_notifications.enabled = true |
-        .notifications.webhook.status_notifications.interval = \$interval"; then
+        .notifications.webhook.status_notifications.interval = \$interval" 6< <(printf '%s' "$webhook_url"); then
         echo -e "${RED}✗ 基本配置保存失败，请检查配置文件 JSON 格式和写入权限${NC}"
         return 1
     fi
@@ -284,7 +305,7 @@ webhook_manage_settings() {
         echo "2. 开启/关闭切换"
         echo "0. 返回上级菜单"
         echo
-        read -p "请选择操作 [0-2]: " choice
+        read -r -p "请选择操作 [0-2]: " choice
 
         case $choice in
             1) webhook_configure_interval ;;
@@ -296,7 +317,8 @@ webhook_manage_settings() {
 }
 
 webhook_configure_interval() {
-    local current_interval=$(jq -r '.notifications.webhook.status_notifications.interval' "$CONFIG_FILE")
+    local current_interval
+    current_interval=$(jq -r '.notifications.webhook.status_notifications.interval' "$CONFIG_FILE")
 
     echo -e "${BLUE}=== 状态通知间隔设置 ===${NC}"
     local interval_display="未设置"
@@ -305,9 +327,10 @@ webhook_configure_interval() {
     fi
     echo -e "当前间隔: $interval_display"
     echo
-    local interval=$(select_notification_interval)
+    local interval
+    interval=$(select_notification_interval)
 
-    update_config ".notifications.webhook.status_notifications.interval = \"$interval\""
+    update_config --arg interval "$interval" '.notifications.webhook.status_notifications.interval = $interval'
     echo -e "${GREEN}状态通知间隔已设置为: $interval${NC}"
 
     setup_webhook_notification_cron
@@ -316,7 +339,8 @@ webhook_configure_interval() {
 }
 
 webhook_toggle_status_notifications() {
-    local current_status=$(jq -r '.notifications.webhook.status_notifications.enabled // false' "$CONFIG_FILE")
+    local current_status
+    current_status=$(jq -r '.notifications.webhook.status_notifications.enabled // false' "$CONFIG_FILE")
 
     if [ "$current_status" = "true" ]; then
         update_config ".notifications.webhook.status_notifications.enabled = false"
@@ -346,5 +370,5 @@ webhook_view_logs() {
     tail -n 20 "$log_file"
     echo "────────────────────────────────────────────────────────"
     echo
-    read -p "按回车键返回..."
+    read -r -p "按回车键返回..."
 }

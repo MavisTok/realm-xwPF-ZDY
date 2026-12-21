@@ -61,6 +61,15 @@ class InstallTests(unittest.TestCase):
         self.assertIn(b'5 0 28-31 * * /usr/local/bin/dog --reset-port 443 scheduled', self.cron)
         self.assertIn(b'0 1 * * * /usr/local/bin/dog --send-email-status', self.cron)
 
+    def test_empty_crontab_requires_exact_diagnostic(self):
+        for code, msg in [(2, b'no crontab for root'), (1, b'no crontab for root\nread error'),
+                          (1, b''), (0, b'warning')]:
+            failure = subprocess.CompletedProcess([], code, b'', msg)
+            with patch.object(m.subprocess, 'run', return_value=failure) as run:
+                with self.assertRaises(RuntimeError):
+                    m.install_cron(self.cfg)
+                self.assertEqual(run.call_count, 1)
+
     def test_cron_error_and_concurrent_change(self):
         ok = subprocess.CompletedProcess([], 0, b'old', b'')
         error = subprocess.CompletedProcess([], 1, b'', b'permission denied')

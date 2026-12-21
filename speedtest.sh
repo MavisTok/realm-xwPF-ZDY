@@ -8,22 +8,19 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 WHITE='\033[1;37m'
 NC='\033[0m'
-SCRIPT_VERSION="1.0.0"
+
 SHORT_CONNECT_TIMEOUT=5
 SHORT_MAX_TIMEOUT=7
-LONG_CONNECT_TIMEOUT=15
-LONG_MAX_TIMEOUT=20
+
+
 
 # 全局变量
 TARGET_IP=""
 TARGET_PORT="5201"
 TEST_DURATION="30"
-ROLE=""
+
 
 # 端口冲突处理相关变量
-STOPPED_PROCESS_PID=""
-STOPPED_PROCESS_CMD=""
-STOPPED_PROCESS_PORT=""
 
 # 清理标志位，防止重复执行
 CLEANUP_DONE=false
@@ -39,24 +36,8 @@ cleanup_on_exit() {
     # 停止可能运行的iperf3服务
     pkill -f "iperf3.*-s" 2>/dev/null || true
 
-    # 恢复被临时停止的进程
-    restore_stopped_process
 
     echo -e "\n${YELLOW}脚本已退出，清理完成${NC}"
-}
-
-# 统一下载函数
-download_from_sources() {
-    local url="$1"
-    local target_path="$2"
-
-    if curl -fsSL --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT "$url" -o "$target_path"; then
-        echo -e "${GREEN}✓ 下载成功${NC}" >&2
-        return 0
-    else
-        echo -e "${RED}✗ 下载失败${NC}" >&2
-        return 1
-    fi
 }
 
 # 全局测试结果数据结构
@@ -175,7 +156,8 @@ install_apt_tool() {
 
 # 安装缺失的工具
 install_missing_tools() {
-    local missing_tools=($(get_missing_tools))
+    local -a missing_tools
+    read -ra missing_tools <<< "$(get_missing_tools)"
 
     if [ ${#missing_tools[@]} -eq 0 ]; then
         return 0
@@ -246,14 +228,14 @@ get_public_ip() {
     local ip=""
 
     # 优先使用ipinfo.io
-    ip=$(curl -s --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT "https://ipinfo.io/ip" 2>/dev/null | tr -d '\n\r ')
+    ip=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT "https://ipinfo.io/ip" 2>/dev/null | tr -d '\n\r ')
     if validate_ip "$ip"; then
         echo "$ip"
         return 0
     fi
 
     # 备用cloudflare trace
-    ip=$(curl -s --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null | grep "ip=" | cut -d'=' -f2 | tr -d '\n\r ')
+    ip=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null | grep "ip=" | cut -d'=' -f2 | tr -d '\n\r ')
     if validate_ip "$ip"; then
         echo "$ip"
         return 0
@@ -295,121 +277,6 @@ check_port_usage() {
 }
 
 # 从端口占用信息中提取进程信息
-extract_process_info() {
-    local port_info="$1"
-    local pid=""
-    local cmd=""
-
-    # 从ss或netstat输出中提取PID和进程名
-    if echo "$port_info" | grep -q "pid="; then
-        # ss格式: users:(("进程名",pid=1234,fd=5))
-        pid=$(echo "$port_info" | grep -o 'pid=[0-9]\+' | cut -d'=' -f2)
-        cmd=$(echo "$port_info" | grep -o '(".*"' | sed 's/("//; s/".*//')
-    else
-        # netstat格式: 1234/进程名
-        local proc_info=$(echo "$port_info" | awk '{print $NF}' | grep -o '[0-9]\+/.*')
-        if [ -n "$proc_info" ]; then
-            pid=$(echo "$proc_info" | cut -d'/' -f1)
-            cmd=$(echo "$proc_info" | cut -d'/' -f2)
-        fi
-    fi
-
-    if [ -n "$pid" ] && [ -n "$cmd" ]; then
-        echo "$pid|$cmd"
-        return 0
-    else
-        return 1
-    fi
-}
-
-# 临时停止占用端口的进程
-stop_port_process() {
-    local port="$1"
-    local port_info=$(check_port_usage "$port")
-
-    if [ -z "$port_info" ]; then
-        return 0  # 端口未被占用
-    fi
-
-    local process_info=$(extract_process_info "$port_info")
-    if [ -z "$process_info" ]; then
-        echo -e "${YELLOW}⚠️  无法获取占用进程信息，跳过进程停止${NC}"
-        return 1
-    fi
-
-    local pid=$(echo "$process_info" | cut -d'|' -f1)
-    local cmd=$(echo "$process_info" | cut -d'|' -f2)
-
-    echo -e "${YELLOW}检测到端口 $port 被占用${NC}"
-    echo -e "${BLUE}占用进程: PID=$pid, 命令=$cmd${NC}"
-    echo ""
-
-    read -p "是否临时停止该进程以进行测试？测试完成后会自动恢复 (y/N): " confirm
-    if [[ $confirm =~ ^[Yy]$ ]]; then
-        # 获取完整的进程命令行用于恢复
-        local full_cmd=$(ps -p "$pid" -o args= 2>/dev/null | head -1)
-        if [ -z "$full_cmd" ]; then
-            full_cmd="$cmd"  # 备用方案
-        fi
-
-        # 停止进程
-        if kill "$pid" 2>/dev/null; then
-            echo -e "${GREEN}✅ 进程已临时停止${NC}"
-
-            # 记录进程信息用于恢复
-            STOPPED_PROCESS_PID="$pid"
-            STOPPED_PROCESS_CMD="$full_cmd"
-            STOPPED_PROCESS_PORT="$port"
-
-            # 等待端口释放
-            sleep 2
-
-            # 验证端口是否已释放
-            if check_port_usage "$port" >/dev/null 2>&1; then
-                echo -e "${YELLOW}⚠️  端口可能仍被占用，请手动检查${NC}"
-                return 1
-            else
-                echo -e "${GREEN}✅ 端口 $port 已释放${NC}"
-                return 0
-            fi
-        else
-            echo -e "${RED}✗ 无法停止进程 (PID: $pid)${NC}"
-            return 1
-        fi
-    else
-        echo -e "${YELLOW}用户选择不停止进程，请手动处理端口冲突或选择其他端口${NC}"
-        return 1
-    fi
-}
-
-# 恢复被停止的进程
-restore_stopped_process() {
-    if [ -n "$STOPPED_PROCESS_CMD" ] && [ -n "$STOPPED_PROCESS_PORT" ]; then
-        echo -e "${BLUE}正在恢复被停止的进程...${NC}"
-        echo -e "${YELLOW}恢复命令: $STOPPED_PROCESS_CMD${NC}"
-
-        # 在后台启动进程
-        nohup $STOPPED_PROCESS_CMD >/dev/null 2>&1 &
-        local new_pid=$!
-
-        # 等待进程启动
-        sleep 3
-
-        # 检查进程是否成功启动并占用端口
-        if check_port_usage "$STOPPED_PROCESS_PORT" >/dev/null 2>&1; then
-            echo -e "${GREEN}✅ 进程已成功恢复 (新PID: $new_pid)${NC}"
-        else
-            echo -e "${YELLOW}⚠️  进程恢复可能失败，请手动检查${NC}"
-            echo -e "${YELLOW}   原始命令: $STOPPED_PROCESS_CMD${NC}"
-        fi
-
-        # 清空记录
-        STOPPED_PROCESS_PID=""
-        STOPPED_PROCESS_CMD=""
-        STOPPED_PROCESS_PORT=""
-    fi
-}
-
 # 测试连通性
 test_connectivity() {
     local ip="$1"
@@ -430,7 +297,7 @@ landing_server_mode() {
 
     # 输入监听端口
     while true; do
-        read -p "监听测试端口 [默认5201]: " input_port
+        read -r -p "监听测试端口 [默认5201]: " input_port
         if [ -z "$input_port" ]; then
             TARGET_PORT="5201"
         elif validate_port "$input_port"; then
@@ -443,13 +310,8 @@ landing_server_mode() {
         # 检测端口冲突并处理
         echo -e "${YELLOW}检查端口 $TARGET_PORT 占用情况...${NC}"
         if check_port_usage "$TARGET_PORT" >/dev/null 2>&1; then
-            if stop_port_process "$TARGET_PORT"; then
-                echo -e "${GREEN}✅ 端口 $TARGET_PORT 可用${NC}"
-                break
-            else
-                echo -e "${RED}端口 $TARGET_PORT 冲突未解决，请选择其他端口${NC}"
-                continue
-            fi
+            echo "端口已占用，请选择其他端口。"
+            continue
         else
             echo -e "${GREEN}✅ 端口 $TARGET_PORT 可用${NC}"
             break
@@ -467,16 +329,15 @@ landing_server_mode() {
         echo -e "${GREEN}✅ iperf3服务已启动 (端口$TARGET_PORT)${NC}"
 
         # 只在服务运行期间设置临时trap
-        trap 'pkill -f "iperf3.*-s.*-p.*$TARGET_PORT" 2>/dev/null; restore_stopped_process; exit' INT TERM
+        trap 'pkill -f "iperf3.*-s.*-p.*$TARGET_PORT" 2>/dev/null; exit' INT TERM
     else
         echo -e "${RED}✗ iperf3服务启动失败${NC}"
-        # 恢复被临时停止的进程
-        restore_stopped_process
         exit 1
     fi
 
     # 获取本机IP
-    local local_ip=$(get_public_ip || echo "获取失败")
+    local local_ip
+    local_ip=$(get_public_ip || echo "获取失败")
 
     echo -e "${BLUE}📋 服务端信息${NC}"
     echo -e "   IP地址: ${GREEN}$local_ip${NC}"
@@ -489,7 +350,7 @@ landing_server_mode() {
     echo -e "${WHITE}按任意键停止服务${NC}"
 
     # 等待用户按键
-    read -n 1 -s
+    read -r -n 1 -s
 
     # 清除临时trap
     trap - INT TERM
@@ -499,8 +360,6 @@ landing_server_mode() {
     echo ""
     echo -e "${GREEN}iperf3服务已停止${NC}"
 
-    # 恢复被临时停止的进程
-    restore_stopped_process
 }
 
 # 执行延迟测试
@@ -514,7 +373,8 @@ run_latency_tests() {
         echo ""
 
         # 后台执行测试，前台显示进度条
-        local temp_result=$(mktemp)
+        local temp_result
+        temp_result=$(mktemp)
         (hping3 -c "$TEST_DURATION" -i 1 -S -p "$TARGET_PORT" "$TARGET_IP" > "$temp_result" 2>&1) &
         local test_pid=$!
 
@@ -525,26 +385,36 @@ run_latency_tests() {
         local exit_code=$?
 
         if [ $exit_code -eq 0 ]; then
-            local result=$(cat "$temp_result")
+            local result
+            result=$(cat "$temp_result")
             echo ""
             echo -e "${BLUE}📋 测试数据:${NC}"
             echo "$result"
 
             # 解析TCP延迟统计和包统计
-            local stats_line=$(echo "$result" | grep "round-trip")
-            local packet_line=$(echo "$result" | grep "packets transmitted")
+            local stats_line
+            stats_line=$(echo "$result" | grep "round-trip")
+            local packet_line
+            packet_line=$(echo "$result" | grep "packets transmitted")
 
             if [ -n "$stats_line" ] && [ -n "$packet_line" ]; then
                 # 提取延迟数据: min/avg/max
-                local stats=$(echo "$stats_line" | awk -F'min/avg/max = ' '{print $2}' | awk '{print $1}')
-                local min_delay=$(echo "$stats" | cut -d'/' -f1)
-                local avg_delay=$(echo "$stats" | cut -d'/' -f2)
-                local max_delay=$(echo "$stats" | cut -d'/' -f3)
+                local stats
+                stats=$(echo "$stats_line" | awk -F'min/avg/max = ' '{print $2}' | awk '{print $1}')
+                local min_delay
+                min_delay=$(echo "$stats" | cut -d'/' -f1)
+                local avg_delay
+                avg_delay=$(echo "$stats" | cut -d'/' -f2)
+                local max_delay
+                max_delay=$(echo "$stats" | cut -d'/' -f3)
 
                 # 提取包统计数据
-                local transmitted=$(echo "$packet_line" | awk '{print $1}')
-                local received=$(echo "$packet_line" | awk '{print $4}')
-                local loss_percent=$(echo "$packet_line" | grep -o '[0-9-]\+%' | head -1)
+                local transmitted
+                transmitted=$(echo "$packet_line" | awk '{print $1}')
+                local received
+                received=$(echo "$packet_line" | awk '{print $4}')
+
+
 
                 # 计算重复包数量
                 local duplicate_count=0
@@ -553,12 +423,16 @@ run_latency_tests() {
                 fi
 
                 # 计算延迟抖动 (最高延迟 - 最低延迟)
-                local jitter=$(awk "BEGIN {printf \"%.1f\", $max_delay - $min_delay}")
+                local jitter
+                jitter=$(awk "BEGIN {printf \"%.1f\", $max_delay - $min_delay}")
 
                 # 提取TTL范围
-                local ttl_values=$(echo "$result" | grep "ttl=" | grep -o "ttl=[0-9]\+" | grep -o "[0-9]\+" | sort -n | uniq)
-                local ttl_min=$(echo "$ttl_values" | head -1)
-                local ttl_max=$(echo "$ttl_values" | tail -1)
+                local ttl_values
+                ttl_values=$(echo "$result" | grep "ttl=" | grep -o "ttl=[0-9]\+" | grep -o "[0-9]\+" | sort -n | uniq)
+                local ttl_min
+                ttl_min=$(echo "$ttl_values" | head -1)
+                local ttl_max
+                ttl_max=$(echo "$ttl_values" | tail -1)
                 local ttl_range="${ttl_min}"
                 if [ "$ttl_min" != "$ttl_max" ]; then
                     ttl_range="${ttl_min}-${ttl_max}"
@@ -589,25 +463,24 @@ run_latency_tests() {
                     set_test_result "packet_sent" "$transmitted"
                     set_test_result "packet_received" "$received"
 
-                    HPING_SUCCESS=true
                 else
                     echo -e "${RED}❌ 数据提取失败${NC}"
-                    HPING_SUCCESS=false
+
                 fi
             else
                 echo -e "${RED}❌ 未找到统计行${NC}"
-                HPING_SUCCESS=false
+
             fi
         else
             echo -e "${RED}❌ 测试执行失败 (可能需要管理员权限)${NC}"
-            HPING_SUCCESS=false
+
         fi
 
         rm -f "$temp_result"
         echo ""
     else
         echo -e "${YELLOW}⚠️  hping3工具不可用，跳过TCP延迟测试${NC}"
-        HPING_SUCCESS=false
+
     fi
 }
 
@@ -619,7 +492,7 @@ show_progress_bar() {
     echo -e "${BLUE}🔄 ${test_name} 进行中...${NC}"
 
     for ((i=1; i<=duration; i++)); do
-        printf "\r  ⏱️ %d/%d秒" $i $duration
+        printf "\r  ⏱️ %d/%d秒" $i "$duration"
         sleep 1
     done
     echo ""
@@ -635,7 +508,8 @@ get_system_kernel_info() {
     fi
 
     # 获取内核信息
-    local kernel_info=$(uname -r 2>/dev/null || echo "未知")
+    local kernel_info
+    kernel_info=$(uname -r 2>/dev/null || echo "未知")
 
     echo "${system_info} | 内核: ${kernel_info}"
 }
@@ -660,11 +534,13 @@ get_tcp_buffer_info() {
 # 获取本机TCP拥塞控制算法和队列信息
 get_local_tcp_info() {
     # 获取拥塞控制算法
-    local congestion=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo "未知")
+    local congestion
+    congestion=$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo "未知")
 
     # 获取队列算法 ip命令
     local qdisc="未知"
-    local default_iface=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
+    local default_iface
+    default_iface=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
     if [ -n "$default_iface" ]; then
         qdisc=$(ip link show "$default_iface" 2>/dev/null | grep -o "qdisc [^ ]*" | awk '{print $2}' | head -1 || echo "未知")
     fi
@@ -680,10 +556,13 @@ parse_iperf3_data() {
     case "$data_type" in
         "transfer")
             # MBytes和GBytes，统一转换为MBytes
-            local transfer_data=$(echo "$line" | grep -o '[0-9.]\+\s*[MG]Bytes' | head -1)
+            local transfer_data
+            transfer_data=$(echo "$line" | grep -o '[0-9.]\+\s*[MG]Bytes' | head -1)
             if [ -n "$transfer_data" ]; then
-                local value=$(echo "$transfer_data" | grep -o '[0-9.]\+')
-                local unit=$(echo "$transfer_data" | grep -o '[MG]Bytes')
+                local value
+                value=$(echo "$transfer_data" | grep -o '[0-9.]\+')
+                local unit
+                unit=$(echo "$transfer_data" | grep -o '[MG]Bytes')
                 if [ "$unit" = "GBytes" ]; then
                     # GBytes转换为MBytes (1 GB = 1024 MB)
                     awk "BEGIN {printf \"%.1f\", $value * 1024}"
@@ -720,7 +599,8 @@ run_tcp_single_thread_test() {
     echo ""
 
     # 后台执行iperf3，前台显示倒计时
-    local temp_result=$(mktemp)
+    local temp_result
+    temp_result=$(mktemp)
     (iperf3 -c "$TARGET_IP" -p "$TARGET_PORT" -t "$TEST_DURATION" -f m > "$temp_result" 2>&1) &
     local test_pid=$!
 
@@ -742,22 +622,28 @@ run_tcp_single_thread_test() {
     fi
 
     if [ $exit_code -eq 0 ]; then
-        local result=$(cat "$temp_result")
+        local result
+        result=$(cat "$temp_result")
         echo ""
         echo -e "${BLUE}📋 测试数据:${NC}"
         # 过滤杂乱信息，保留核心测试数据
         echo "$result" | sed -n '/\[ *[0-9]\]/,/^$/p' | sed '/^- - - - -/,$d' | sed '/^$/d'
 
         # 解析最终结果
-        local final_line=$(echo "$result" | grep "sender$" | tail -1)
-        local cpu_line=$(echo "$result" | grep "CPU Utilization" | tail -1)
+        local final_line
+        final_line=$(echo "$result" | grep "sender$" | tail -1)
+        local cpu_line
+        cpu_line=$(echo "$result" | grep "CPU Utilization" | tail -1)
 
         if [ -n "$final_line" ]; then
-            local final_transfer=$(parse_iperf3_data "$final_line" "transfer")
-            local final_bitrate=$(parse_iperf3_data "$final_line" "bitrate")
+            local final_transfer
+            final_transfer=$(parse_iperf3_data "$final_line" "transfer")
+            local final_bitrate
+            final_bitrate=$(parse_iperf3_data "$final_line" "bitrate")
 
             # 提取重传次数
-            local final_retrans=$(echo "$final_line" | awk '{print $(NF-1)}')
+            local final_retrans
+            final_retrans=$(echo "$final_line" | awk '{print $(NF-1)}')
 
             # CPU使用率
             local cpu_local=""
@@ -828,7 +714,7 @@ run_bandwidth_tests() {
     # 检查工具
     if ! check_tool "iperf3"; then
         echo -e "${YELLOW}⚠️  iperf3工具不可用，跳过带宽测试${NC}"
-        TCP_SUCCESS=false
+
         UDP_SINGLE_SUCCESS=false
         UDP_DOWNLOAD_SUCCESS=false
         return
@@ -838,7 +724,7 @@ run_bandwidth_tests() {
     if ! nc -z -w3 "$TARGET_IP" "$TARGET_PORT" >/dev/null 2>&1; then
         echo -e "  ${RED}无法连接到目标服务器${NC}"
         echo -e "  ${YELLOW}请确认目标服务器运行: iperf3 -s -p $TARGET_PORT${NC}"
-        TCP_SUCCESS=false
+
         UDP_SINGLE_SUCCESS=false
         UDP_DOWNLOAD_SUCCESS=false
         echo ""
@@ -884,7 +770,8 @@ run_udp_single_test() {
     fi
 
     # 后台执行iperf3，前台显示倒计时
-    local temp_result=$(mktemp)
+    local temp_result
+    temp_result=$(mktemp)
     (iperf3 -c "$TARGET_IP" -p "$TARGET_PORT" -u -b "$udp_bandwidth" -t "$TEST_DURATION" -f m > "$temp_result" 2>&1) &
     local test_pid=$!
     show_progress_bar "$TEST_DURATION" "UDP单线程测试"
@@ -893,19 +780,24 @@ run_udp_single_test() {
     local exit_code=$?
 
     if [ $exit_code -eq 0 ]; then
-        local result=$(cat "$temp_result")
+        local result
+        result=$(cat "$temp_result")
         echo ""
         echo -e "${BLUE}📋 测试数据:${NC}"
         # 过滤杂乱信息，保留核心测试数据
         echo "$result" | sed -n '/\[ *[0-9]\]/,/^$/p' | sed '/^- - - - -/,$d' | sed '/^$/d'
 
         # 解析最终结果
-        local sender_line=$(echo "$result" | grep "sender$" | tail -1)
-        local receiver_line=$(echo "$result" | grep "receiver$" | tail -1)
+        local sender_line
+        sender_line=$(echo "$result" | grep "sender$" | tail -1)
+        local receiver_line
+        receiver_line=$(echo "$result" | grep "receiver$" | tail -1)
 
         if [ -n "$sender_line" ]; then
-            local final_transfer=$(parse_iperf3_data "$sender_line" "transfer")
-            local final_bitrate=$(parse_iperf3_data "$sender_line" "bitrate")
+            local final_transfer
+            final_transfer=$(parse_iperf3_data "$sender_line" "transfer")
+            local final_bitrate
+            final_bitrate=$(parse_iperf3_data "$sender_line" "bitrate")
 
             echo -e "${GREEN}UDP上行测试完成${NC}"
             echo -e "使用指令: ${YELLOW}iperf3 -c $TARGET_IP -p $TARGET_PORT -u -b $udp_bandwidth -t $TEST_DURATION -f m${NC}"
@@ -914,7 +806,8 @@ run_udp_single_test() {
             echo ""
 
             # 解析接收端信息和CPU信息
-            local cpu_line=$(echo "$result" | grep "CPU Utilization" | tail -1)
+            local cpu_line
+            cpu_line=$(echo "$result" | grep "CPU Utilization" | tail -1)
             local cpu_local=""
             local cpu_remote=""
             if [ -n "$cpu_line" ]; then
@@ -923,10 +816,14 @@ run_udp_single_test() {
             fi
 
             if [ -n "$receiver_line" ]; then
-                local receiver_transfer=$(parse_iperf3_data "$receiver_line" "transfer")
-                local receiver_bitrate=$(parse_iperf3_data "$receiver_line" "bitrate")
-                local jitter=$(parse_iperf3_data "$receiver_line" "jitter")
-                local loss_info=$(parse_iperf3_data "$receiver_line" "loss")
+
+
+                local receiver_bitrate
+                receiver_bitrate=$(parse_iperf3_data "$receiver_line" "bitrate")
+                local jitter
+                jitter=$(parse_iperf3_data "$receiver_line" "jitter")
+                local loss_info
+                loss_info=$(parse_iperf3_data "$receiver_line" "loss")
 
                 # receiver_bitrate格式Mbits/sec
                 local recv_mbps="N/A"
@@ -937,7 +834,8 @@ run_udp_single_test() {
                 fi
 
                 # 计算目标速率显示（与-b参数一致）
-                local target_mbps=$(echo "$udp_bandwidth" | sed 's/M$//')
+                local target_mbps
+                target_mbps=$(echo "$udp_bandwidth" | sed 's/M$//')
 
                 echo -e "有效吞吐量 (吞吐率): ${YELLOW}${recv_mbps} Mbps${NC} (${YELLOW}${recv_mb_per_sec} MB/s${NC})"
                 echo -e "丢包率 (Packet Loss): ${YELLOW}${loss_info:-N/A}${NC}"
@@ -982,7 +880,8 @@ run_tcp_download_test() {
     echo ""
 
     # 后台执行测试，前台显示进度条
-    local temp_result=$(mktemp)
+    local temp_result
+    temp_result=$(mktemp)
     (iperf3 -c "$TARGET_IP" -p "$TARGET_PORT" -t "$TEST_DURATION" -f m -R > "$temp_result" 2>&1) &
     local test_pid=$!
 
@@ -993,20 +892,26 @@ run_tcp_download_test() {
     local exit_code=$?
 
     if [ $exit_code -eq 0 ]; then
-        local result=$(cat "$temp_result")
+        local result
+        result=$(cat "$temp_result")
         echo ""
         echo -e "${BLUE}📋 测试数据:${NC}"
         echo "$result" | sed -n '/\[ *[0-9]\]/,/^$/p' | sed '/^- - - - -/,$d' | sed '/^$/d'
 
         # 解析最终结果 - 下行测试需要使用receiver行数据
-        local sender_line=$(echo "$result" | grep "sender$" | tail -1)
-        local receiver_line=$(echo "$result" | grep "receiver$" | tail -1)
-        local cpu_line=$(echo "$result" | grep "CPU Utilization" | tail -1)
+        local sender_line
+        sender_line=$(echo "$result" | grep "sender$" | tail -1)
+        local receiver_line
+        receiver_line=$(echo "$result" | grep "receiver$" | tail -1)
+        local cpu_line
+        cpu_line=$(echo "$result" | grep "CPU Utilization" | tail -1)
 
         if [ -n "$receiver_line" ]; then
             # 使用receiver行数据（真实下行速率）
-            local final_transfer=$(parse_iperf3_data "$receiver_line" "transfer")
-            local final_bitrate=$(parse_iperf3_data "$receiver_line" "bitrate")
+            local final_transfer
+            final_transfer=$(parse_iperf3_data "$receiver_line" "transfer")
+            local final_bitrate
+            final_bitrate=$(parse_iperf3_data "$receiver_line" "bitrate")
 
             # 重传次数仍从sender行获取
             local final_retrans=""
@@ -1088,7 +993,8 @@ run_udp_download_test() {
     fi
 
     # 后台执行测试，前台显示进度条
-    local temp_result=$(mktemp)
+    local temp_result
+    temp_result=$(mktemp)
     (iperf3 -c "$TARGET_IP" -p "$TARGET_PORT" -u -b "$udp_bandwidth" -t "$TEST_DURATION" -f m -R > "$temp_result" 2>&1) &
     local test_pid=$!
 
@@ -1099,15 +1005,18 @@ run_udp_download_test() {
     local exit_code=$?
 
     if [ $exit_code -eq 0 ]; then
-        local result=$(cat "$temp_result")
+        local result
+        result=$(cat "$temp_result")
         echo ""
         echo -e "${BLUE}📋 测试数据:${NC}"
         # 过滤杂乱信息，保留核心测试数据
         echo "$result" | sed -n '/\[ *[0-9]\]/,/^$/p' | sed '/^- - - - -/,$d' | sed '/^$/d'
 
         # 解析最终结果
-        local sender_line=$(echo "$result" | grep "sender$" | tail -1)
-        local receiver_line=$(echo "$result" | grep "receiver$" | tail -1)
+        local sender_line
+        sender_line=$(echo "$result" | grep "sender$" | tail -1)
+        local receiver_line
+        receiver_line=$(echo "$result" | grep "receiver$" | tail -1)
 
         if [ -n "$sender_line" ]; then
             echo -e "${GREEN}UDP下行测试完成${NC}"
@@ -1117,7 +1026,8 @@ run_udp_download_test() {
             echo ""
 
             # 解析接收端信息和CPU信息
-            local cpu_line=$(echo "$result" | grep "CPU Utilization" | tail -1)
+            local cpu_line
+            cpu_line=$(echo "$result" | grep "CPU Utilization" | tail -1)
             local cpu_local=""
             local cpu_remote=""
             if [ -n "$cpu_line" ]; then
@@ -1126,10 +1036,14 @@ run_udp_download_test() {
             fi
 
             if [ -n "$receiver_line" ]; then
-                local receiver_transfer=$(parse_iperf3_data "$receiver_line" "transfer")
-                local receiver_bitrate=$(parse_iperf3_data "$receiver_line" "bitrate")
-                local jitter=$(parse_iperf3_data "$receiver_line" "jitter")
-                local loss_info=$(parse_iperf3_data "$receiver_line" "loss")
+
+
+                local receiver_bitrate
+                receiver_bitrate=$(parse_iperf3_data "$receiver_line" "bitrate")
+                local jitter
+                jitter=$(parse_iperf3_data "$receiver_line" "jitter")
+                local loss_info
+                loss_info=$(parse_iperf3_data "$receiver_line" "loss")
 
                 # receiver_bitrate格式Mbits/sec
                 local recv_mbps="N/A"
@@ -1140,7 +1054,8 @@ run_udp_download_test() {
                 fi
 
                 # 计算目标速率显示（与-b参数一致）
-                local target_mbps=$(echo "$udp_bandwidth" | sed 's/M$//')
+                local target_mbps
+                target_mbps=$(echo "$udp_bandwidth" | sed 's/M$//')
 
                 echo -e "有效吞吐量 (吞吐率): ${YELLOW}${recv_mbps} Mbps${NC} (${YELLOW}${recv_mb_per_sec} MB/s${NC})"
                 echo -e "丢包率 (Packet Loss): ${YELLOW}${loss_info:-N/A}${NC}"
@@ -1182,10 +1097,10 @@ run_udp_download_test() {
 
 
 # 全局测试结果变量
-HPING_SUCCESS=false
+
 TCP_SINGLE_SUCCESS=false
 TCP_DOWNLOAD_SUCCESS=false
-TCP_SUCCESS=false
+
 UDP_SINGLE_SUCCESS=false
 UDP_DOWNLOAD_SUCCESS=false
 
@@ -1198,21 +1113,16 @@ run_performance_tests() {
     echo ""
 
     # 重置测试结果
-    HPING_SUCCESS=false
+
     TCP_SINGLE_SUCCESS=false
     TCP_DOWNLOAD_SUCCESS=false
-    TCP_SUCCESS=false
+
     UDP_SINGLE_SUCCESS=false
     UDP_DOWNLOAD_SUCCESS=false
 
     # 执行各项测试
     run_latency_tests
     run_bandwidth_tests
-
-    # 设置TCP总体成功状态
-    if [ "$TCP_SINGLE_SUCCESS" = true ] || [ "$TCP_DOWNLOAD_SUCCESS" = true ]; then
-        TCP_SUCCESS=true
-    fi
 
     # 生成综合报告
     generate_final_report
@@ -1229,24 +1139,30 @@ generate_final_report() {
     echo -e "  本机（客户端）发起测试"
 
     # 隐藏完整IP地址，只显示前两段
-    local masked_ip=$(echo "$TARGET_IP" | awk -F'.' '{print $1"."$2".*.*"}')
+    local masked_ip
+    masked_ip=$(echo "$TARGET_IP" | awk -F'.' '{print $1"."$2".*.*"}')
     echo -e "  目标: $masked_ip:$TARGET_PORT"
 
     echo -e "  测试方向: 客户端 ↔ 服务端 "
     echo -e "  单项测试时长: ${TEST_DURATION}秒"
 
     # 显示系统和内核信息
-    local system_kernel_info=$(get_system_kernel_info)
+    local system_kernel_info
+    system_kernel_info=$(get_system_kernel_info)
     echo -e "  系统：${YELLOW}${system_kernel_info}${NC}"
 
     # 获取并显示本机TCP信息
-    local local_tcp_info=$(get_local_tcp_info)
+    local local_tcp_info
+    local_tcp_info=$(get_local_tcp_info)
     echo -e "  本机：${YELLOW}${local_tcp_info}${NC}（拥塞控制算法+队列）"
 
     # 显示TCP缓冲区信息
-    local tcp_buffer_info=$(get_tcp_buffer_info)
-    local rmem_info=$(echo "$tcp_buffer_info" | cut -d'|' -f1 | cut -d':' -f2)
-    local wmem_info=$(echo "$tcp_buffer_info" | cut -d'|' -f2 | cut -d':' -f2)
+    local tcp_buffer_info
+    tcp_buffer_info=$(get_tcp_buffer_info)
+    local rmem_info
+    rmem_info=$(echo "$tcp_buffer_info" | cut -d'|' -f1 | cut -d':' -f2)
+    local wmem_info
+    wmem_info=$(echo "$tcp_buffer_info" | cut -d'|' -f2 | cut -d':' -f2)
     echo -e "  TCP接收缓冲区（rmem）：${YELLOW}${rmem_info}${NC}"
     echo -e "  TCP发送缓冲区（wmem）：${YELLOW}${wmem_info}${NC}"
     echo ""
@@ -1319,7 +1235,7 @@ generate_final_report() {
 
     echo -e "测试完成时间: $(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S') | 脚本开源地址：https://github.com/MavisTok/realm-xwPF-ZDY"
     echo -e "${WHITE}按任意键返回主菜单...${NC}"
-    read -n 1 -s
+    read -r -n 1 -s
 }
 
 # 客户端模式 - 发起测试
@@ -1330,7 +1246,7 @@ relay_server_mode() {
 
     # 输入服务端IP (目标服务器)
     while true; do
-        read -p "服务端IP (目标服务器) [默认127.0.0.1]: " TARGET_IP
+        read -r -p "服务端IP (目标服务器) [默认127.0.0.1]: " TARGET_IP
 
         if [ -z "$TARGET_IP" ]; then
             TARGET_IP="127.0.0.1"
@@ -1344,7 +1260,7 @@ relay_server_mode() {
 
     # 输入测试端口
     while true; do
-        read -p "测试端口 [默认5201]: " input_port
+        read -r -p "测试端口 [默认5201]: " input_port
         if [ -z "$input_port" ]; then
             TARGET_PORT="5201"
             break
@@ -1358,7 +1274,7 @@ relay_server_mode() {
 
     # 输入测试时长
     while true; do
-        read -p "测试时长(秒) [默认30]: " input_duration
+        read -r -p "测试时长(秒) [默认30]: " input_duration
         if [ -z "$input_duration" ]; then
             TEST_DURATION="30"
             break
@@ -1388,7 +1304,7 @@ relay_server_mode() {
         echo -e "${YELLOW}3. 防火墙已放行端口${NC}"
         echo ""
         echo -e "${WHITE}按任意键返回主菜单...${NC}"
-        read -n 1 -s
+        read -r -n 1 -s
     fi
 }
 
@@ -1417,7 +1333,7 @@ uninstall_speedtest() {
     echo -e "${BLUE}• 清理临时文件${NC}"
     echo ""
 
-    read -p "确认卸载？(y/N): " confirm
+    read -r -p "确认卸载？(y/N): " confirm
     if [[ $confirm =~ ^[Yy]$ ]]; then
         # 停止可能运行的iperf3服务
         echo -e "${YELLOW}停止测试服务...${NC}"
@@ -1429,11 +1345,11 @@ uninstall_speedtest() {
 
         # 清理临时文件
         echo -e "${BLUE}清理临时文件...${NC}"
-        rm -f /tmp/speedtest_* 2>/dev/null || true
 
         # 删除脚本文件
         echo -e "${BLUE}删除脚本文件...${NC}"
-        local scripts=($(get_script_paths))
+        local -a scripts
+        mapfile -t scripts < <(get_script_paths)
         local deleted_count=0
 
         for script_path in "${scripts[@]}"; do
@@ -1451,7 +1367,7 @@ uninstall_speedtest() {
         echo ""
         echo -e "${GREEN}✅ 卸载完成${NC}"
         echo -e "${WHITE}按任意键退出...${NC}"
-        read -n 1 -s
+        read -r -n 1 -s
         exit 0
     else
         show_main_menu
@@ -1472,15 +1388,15 @@ show_main_menu() {
     echo ""
 
     while true; do
-        read -p "请输入选择 [0-4]: " choice
+        read -r -p "请输入选择 [0-4]: " choice
         case $choice in
             1)
-                ROLE="relay"
+
                 relay_server_mode
                 show_main_menu
                 ;;
             2)
-                ROLE="landing"
+
                 landing_server_mode
                 show_main_menu
                 ;;
@@ -1502,49 +1418,11 @@ show_main_menu() {
     done
 }
 
-# 更新脚本：与主脚本相同的模式——比对远端版本，有新版才询问下载
+# 脚本随校验过的发布包一起更新
 manual_update_script() {
-    echo -e "${YELLOW}正在检查脚本更新...${NC}"
-
-    local script_url="https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/speedtest.sh"
-    local remote_ver=$(curl -sL --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT         "$script_url" 2>/dev/null |         grep -E '^SCRIPT_VERSION=' | head -1 | cut -d'"' -f2)
-
-    if [ -z "$remote_ver" ]; then
-        echo -e "${RED}✗ 无法获取远端版本，请检查网络连接${NC}"
-        read -p "按回车键返回..."
-        return
-    fi
-
-    if [ "$remote_ver" = "$SCRIPT_VERSION" ]; then
-        echo -e "${GREEN}✓ 脚本已是最新版本 ($SCRIPT_VERSION)${NC}"
-        read -p "按回车键返回..."
-        return
-    fi
-
-    echo -e "${YELLOW}发现脚本新版本: ${SCRIPT_VERSION} → ${remote_ver}${NC}"
-    read -p "是否更新脚本？(y/n) [默认: y]: " update_choice
-    update_choice="${update_choice:-y}"
-    if ! [[ "$update_choice" =~ ^[Yy]$ ]]; then
-        echo -e "${BLUE}使用现有版本${NC}"
-        read -p "按回车键返回..."
-        return
-    fi
-
-    local temp_file=$(mktemp)
-    if download_from_sources "$script_url" "$temp_file"; then
-        mv "$temp_file" "$0"
-        chmod +x "$0"
-        echo -e "${GREEN}✓ 脚本已更新到 ${remote_ver}，正在重启...${NC}"
-        sleep 1
-        exec "$0"
-    else
-        rm -f "$temp_file"
-        echo -e "${RED}✗ 更新失败${NC}"
-        read -p "按回车键返回..."
-    fi
+    echo '测速脚本随 xwPF 发布包一起更新，请校验后重新安装。'
 }
 
-# 主函数
 main() {
     check_root
 

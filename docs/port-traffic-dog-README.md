@@ -73,38 +73,13 @@
 <a id="upgrade"></a>
 ## 安装与更新
 
-适用于 Debian 11+ 或 Ubuntu 22.04+，需要 root、systemd 和可用的 nftables。以下命令均在 root 终端执行，精简系统请先用 `apt-get update && apt-get install -y ca-certificates curl` 补齐下载工具。
+适用于 Debian 11+ 或 Ubuntu 22.04+，需要 root、systemd 和可用的 nftables。先按[安全安装与迁移](security.md)核对完整包的 SHA256 并解压，在该目录中运行 `bash ./install.sh --local`。只安装流量狗可追加 `--dog-only`。从旧版迁移时请在主控和各目标机分别执行。
 
-### 首次安装或从旧版迁移
-
-```bash
-curl -q -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash
-```
-
-安装后执行 `dog`。主菜单 **8** 管理节点，**7 → 3** 配置 Telegram 私聊管理。原有管理员升级后可操作已登记设备、升级程序、增删节点及安装和管理 Realm，请预先核对授权。
-
-- 程序从 [MavisTok/realm-xwPF-ZDY](https://github.com/MavisTok/realm-xwPF-ZDY) 的 `main` 分支整体下载。安装器会补齐依赖、启用 cron、创建整机监控项和 nftables 监控表。
-- 自动检测同机的 [233boy 管理脚本](https://github.com/233boy/sing-box/tree/6082f1bf70ed4550a5fbd5c9fe147ba5228189d5) 和 [sing-box 内核](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10)。新装时下载固定版本并校验 SHA-256，注册并启动 systemd 服务，默认没有入站监听。支持 amd64、arm64。
-- 已有完整的 233boy 安装会跳过，不更换内核或重启服务。若仅缺少整个 `sh/` 且系统服务路径吻合，会补回管理脚本。其他冲突安装保持原样。遇到下载失败或冲突，流量狗可独立使用，排查后用 `dog --install-233boy` 重试。
-- 只安装监控时使用下列命令。以后执行 `dog update --dog-only` 跳过 233boy。进入本机菜单 **6** 或 **8** 会检测并补装。
-
-```bash
-curl -q -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash -s -- --dog-only
-```
+安装后运行 `dog`。主菜单 **8** 管理节点，**7 → 3** 配置 Telegram 私聊管理。升级后请核对管理员权限。
 
 ### 日常更新
 
-从 1.7.x 或更早版本首次升级时，主控和每台被管机都要在终端执行一次 `dog update --dog-only`。不支持 `update` 的旧版可重新运行上方安装命令。
-
-| 使用场景 | 命令或入口 |
-| --- | --- |
-| 仅升级流量狗及其依赖 | 终端 `dog upgrade`，等同于 `dog update --dog-only` |
-| 更新并按需补装 233boy 与 sing-box | 终端 `dog update` 或主菜单 **5** |
-| 查看本机版本、检查依赖 | `dog --version`、`dog --check-deps` |
-| 通过 Telegram 仅升级流量狗 | 管理员私聊 `/update` 或 `/update hk`，也可以点设备详情的「程序升级」 |
-| 查询版本和最近一次 TG 后台任务 | `/version` 或 `/version hk`，也可以点「查看进度」 |
-
-`/upgrade` 是 `/update` 的别名。请将 `hk` 替换为登记的设备名。确认后，目标机通过 systemd 在后台从本仓库的 `main` 分支更新，期间机器人仍可接收消息。提交任务后请刷新进度，看到「已完成」才表示成功。相同版本号也会重新拉取。主控机的轮询进程最迟在下一轮切换到新程序。
+在目标机本地设置 `/etc/port-traffic-dog/release.pin`。终端执行 `dog upgrade` 仅更新流量狗，`dog update` 会同时检查 233boy 和 sing-box。管理员私聊 `/update` 或 `/update hk` 可仅更新指定设备的流量狗，用 `/version` 或 `/version hk` 查询结果。目标或摘要发生变化时需要重新确认。
 
 同一台机器一次只能执行一个 TG 安装或升级任务。任务失败或中断时请在目标机运行 `journalctl -u port-traffic-dog-maintenance.service -n 80` 检查日志，再用 `dog --version` 和 `dog --check-deps` 确认实际状态。
 
@@ -113,17 +88,6 @@ curl -q -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercont
 程序按版本目录放在 `/opt/port-traffic-dog/releases/`。通过检查后切换 `current` 链接，快捷命令 `/usr/local/bin/dog` 指向活动版本。旧版本保留，安装前的配置、快捷命令和计划任务备份位于 `/opt/port-traffic-dog/backups/`。备份可能包含凭据，仅限 root 读取。
 
 安装器重新生成流量狗自己的定时任务，保留其他任务。默认开机恢复监控、每分钟采集整机流量、每 5 分钟保存监控快照、每天检查到期规则。推送、机器人轮询和配额重置按原配置启用。
-
-### 手动下载程序包
-
-[下载完整程序包](https://github.com/MavisTok/realm-xwPF-ZDY/raw/refs/heads/main/port-traffic-dog-tg.tar.gz) · [更新日志](../CHANGELOG.md)
-
-在空目录解压后执行以下命令。此模式使用本地程序文件，缺失的系统依赖和 233boy 仍需联网获取。
-
-```bash
-tar -xzf port-traffic-dog-tg.tar.gz
-bash install.sh --local
-```
 
 ## 系统要求
 
@@ -194,17 +158,17 @@ bash install.sh --local
 <a id="security"></a>
 ### 安全防护与紧急锁定
 
-主控和被管机都需要升级到 **1.9.0**。在每台服务器的 root 终端执行，锁定只作用于当前机器。
+主控和被管机都需要升级到 **1.9.1**。在每台服务器的 root 终端执行，锁定只作用于当前机器。
 
 | 命令 | 作用 |
 | --- | --- |
 | `dog security status` | 查看锁定状态、管理员、API 类型、群推送配置及累计过滤和限流数量 |
-| `dog security lock` | 暂停本机 Telegram 轮询、回复、定时推送和流量狗 SSH 设备代理。断网可用，重启和升级后保持锁定 |
+| `dog security lock` | 暂停本机 Telegram 轮询、回复、定时推送、Webhook 和流量狗 SSH 设备代理。断网可用，重启和升级后保持锁定 |
 | `dog security unlock` | 清除旧面板和待输入状态，保留用户授权。按消息时间跳过锁定期间的文字指令，下一轮请发送 `/menu` |
 
 **发现异常时**，先在主控执行 `dog security lock`。如果怀疑主控或 SSH 密钥泄露，也在相关目标机本地锁定，检查并撤销异常密钥。核对管理员、用户、设备和转发规则。Bot Token 泄露时在 [@BotFather](https://t.me/BotFather) 撤销旧 Token，重新配置并授权。新授权需要联网，请在确认旧凭据已失效、服务器可信后解锁并完成授权。
 
-锁定期间已有转发、监控、普通 SSH 登录和本机终端管理继续可用。已经发出的请求及已启动的任务可能继续执行。锁定不会撤销密钥、修改 sshd 或防火墙，也不会停止其他通知渠道。解锁前请校准服务器时间。
+锁定期间已有转发、监控、普通 SSH 登录和本机终端管理继续可用。已经发出的请求及已启动的任务可能继续执行。锁定不会撤销密钥、修改 sshd 或防火墙，也不会停止独立邮件通知。解锁前请校准服务器时间。
 
 **默认保护**
 
@@ -216,7 +180,7 @@ bash install.sh --local
 <a id="devices"></a>
 #### 一个机器人接入多台服务器
 
-主控机先执行 `dog update` 升级到 1.7.0 或更新版本。**只有主控轮询这个 Bot Token**。目标机应有可达的 OpenSSH 服务，允许 root 通过密钥登录。安装器会安装 SSH 客户端，不会开启 root 登录、修改 sshd 配置或放行防火墙。
+请先按安全迁移说明更新各机器。**只有主控轮询这个 Bot Token**。目标机应有可达的 OpenSSH 服务，允许 root 通过密钥登录。安装器会安装 SSH 客户端，不会开启 root 登录、修改 sshd 配置或放行防火墙。
 
 ##### 在 Telegram 添加设备
 
@@ -230,57 +194,16 @@ bash install.sh --local
 
 **新服务器或尚未配置 SSH 密钥**
 
-1. 点 **复制接入命令**。在你本次要接入的目标机上以 root 执行。若系统缺少 curl，先运行 `apt-get update && apt-get install -y ca-certificates curl`。请只使用自己刚刚生成的命令，执行他人发来的命令可能将服务器管理权交给对方。
-2. 命令从本仓库安装或更新流量狗，检查 233boy，向 `/root/.ssh/authorized_keys` 添加临时公钥。只允许执行流量狗的受限命令。现有授权保留。
+1. 点 **复制接入命令**。只执行自己刚生成的命令。若命令以 `bash ./install.sh` 开头，需在目标机当前目录准备已核实的安装器。若以 `/usr/local/bin/dog` 开头，需预装新版流量狗。
+2. 在目标机以 root 执行。接入操作向 `/root/.ssh/authorized_keys` 添加临时受限公钥，保留现有授权。
 3. 将目标机输出的 `DOG1.` 开头的完整一行复制到当前管理员私聊。该码包含本次接入编号和目标机的 Ed25519 主机公钥。只使用来自目标机可信终端的输出。主控固定该公钥，通过 SSH 验证设备，激活专用授权后保存登记。成功后点 **打开设备**，也可以发送 `/device hk`。
 4. 命令和配对窗口有效期为 5 分钟，请保持两端时间准确。等待配对时不要切换面板。点 **取消接入** 可删除待配对私钥。未激活的临时公钥到期后失效，主控轮询时清理过期待配对密钥。超时后重新发送 `/adddevice` 即可。
 
 **已有 SSH 授权**
 
-目标机已经安装支持多设备管理的流量狗，主控 root 账户已能通过 SSH 密钥连接，并已核验主机密钥时，发送 `/adddevice hk hk-server`，点 **已有 SSH 授权，直接添加**。可以使用主控的 SSH 别名。省略端口时沿用 SSH 配置。此方式通过既有授权验证设备，不修改远端公钥。
+已有授权可能允许完整 root 访问，建议优先使用 `DOG1.` 受限配对。所有连接使用 `ssh -F /dev/null`，请使用真实域名或 IP，默认端口 22。先在可信终端核验目标机 Ed25519 主机指纹，确保主控 root 的默认密钥和已知主机记录适用，再选择已有授权。该方式不会替你限制远端公钥权限。
 
-**常见问题**
-
-- 一键接入默认使用 22 端口。其他端口请单独填写，不要写成 `IP:端口`。域名或 IPv6 地址应可从主控机访问。
-- 连接失败时检查主控到目标机的 SSH 连通性、端口、root 公钥登录策略、目标机的 `/etc/ssh/ssh_host_ed25519_key.pub` 和 `/usr/local/bin/dog`。自定义主机密钥或授权路径可选择下方手动配置。
-- 主控自动生成的专用密钥保存在 `/etc/port-traffic-dog/devices.d/`，请限制 root 访问。配置导出不包含该目录和设备登记表。导入其他配置会保留本机设备。更换主控机请重新配对。
-
-##### 手动配置 SSH（可选）
-
-如已有密钥管理流程，也可以在终端手动接入。两端先安装流量狗。
-
-1. 在主控机的 root 终端创建专用密钥。下面以设备 `hk` 为例。已有同名文件时请先换文件名，避免覆盖。无人值守连接需要可供 cron 使用的密钥，妥善保护私钥。
-
-   ```bash
-   ssh-keygen -t ed25519 -f /root/.ssh/dog_hk -N ''
-   cat /root/.ssh/dog_hk.pub
-   ```
-
-2. 在被管机将下行追加到 `/root/.ssh/authorized_keys`，用上一步输出的**完整公钥**替换 `ssh-ed25519 AAAA... dog-hk`。保留其他登录授权，目录权限设为 700，文件权限设为 600。此密钥可执行设备管理操作，请仅授权可信主控。
-
-   ```text
-   restrict,command="/usr/local/bin/dog --device-agent" ssh-ed25519 AAAA... dog-hk
-   ```
-
-3. 在主控机的 `/root/.ssh/config` 增加以下配置，替换示例地址和端口。使用独立别名，避免与已有 Host 重叠。
-
-   ```sshconfig
-   Host hk-server
-       HostName 192.0.2.10
-       Port 22
-       User root
-       IdentityFile /root/.ssh/dog_hk
-       IdentitiesOnly yes
-   ```
-
-4. 在被管机控制台用 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` 查看主机指纹。在主控机执行下面第一条命令，核对指纹一致后再接受。看到 JSON 设备信息后登记。主机密钥未知或发生变化时，流量狗将拒绝连接。
-
-   ```bash
-   echo '["info",[],"preview",""]' | ssh -T -o HostKeyAlgorithms=ssh-ed25519 hk-server /usr/local/bin/dog --device-agent
-   dog device add hk hk-server
-   dog device check hk
-   dog device list
-   ```
+专用密钥保存在主控机 `/etc/port-traffic-dog/devices.d/`，仅限 root 访问。配置包不含该目录和设备登记表。更换主控机请重新配对。
 
 设备名可用 1–24 位英文字母、数字、下划线和连字符，以字母或数字开头。`local` 保留给主控机。也可以使用 `dog device add hk 192.0.2.10 2222` 显式指定端口。登记表保存在主控机 `/etc/port-traffic-dog/devices.json`，仅 root 可读写。不要把密码、私钥或 Bot Token 发给机器人。
 

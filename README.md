@@ -12,29 +12,21 @@
   <a href="docs/port-traffic-dog-README.md">流量狗手册</a> ·
   <a href="docs/realm.md">Realm 指南</a> ·
   <a href="CHANGELOG.md">更新日志</a> ·
-  <a href="https://github.com/MavisTok/realm-xwPF-ZDY/raw/refs/heads/main/port-traffic-dog-tg.tar.gz">下载流量狗</a> ·
+  <a href="https://github.com/MavisTok/realm-xwPF-ZDY/releases">下载流量狗</a> ·
   <a href="docs/README_EN.md">English</a>
 </p>
 
-## 一键安装与更新
+## 安装与更新
 
-在 **Debian 11+** 或 **Ubuntu 22.04+** 的 root 终端执行。系统需使用 systemd 并已安装 curl。
+在 Debian 11+ 或 Ubuntu 22.04+ 的 systemd 主机上使用 root 终端。首次安装或从旧版迁移前，请按[安全安装与迁移](docs/security.md)核实完整包的 SHA256，在新目录解压，再执行 `bash ./install.sh --local --dog-only`。省略 `--dog-only` 可按需补装 233boy 和 sing-box。
 
-```bash
-curl -q -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash
-```
-
-安装后运行 `dog` 打开菜单，选择 **8** 管理本机节点。**仅升级流量狗**用 `dog upgrade`，需要同时检查 233boy 用 `dog update`。
-
-从 1.7 升级时，先在主控和各目标机执行一次 `dog update --dog-only`。更早版本若没有更新命令，重新运行上方安装命令。1.8 及以上版本可在 Telegram 里更新。
-
-安装器按需补装 233boy 和 sing-box，默认不创建节点。[只安装流量监控或从旧版升级](docs/port-traffic-dog-README.md#upgrade)
+安装后运行 `dog` 打开菜单。常规更新前先在目标机指定可信版本和摘要。[更新说明](docs/port-traffic-dog-README.md#upgrade)
 
 ## Telegram 多设备管理
 
 **只在主控机配置机器人**。新机器人可先用 `dog security ids` 查询个人 ID。运行 `dog`，选 **7 → 1 → 1** 填写机器人信息，再选 **7 → 3 → 1** 授权管理员。[配置步骤](docs/port-traffic-dog-README.md#telegram通知配置)
 
-**安全检查**　主控和各设备升级到 1.9 后，在对应服务器执行 `dog security status`。发现异常时用 `dog security lock` 暂停本机 Telegram 收发和设备代理。[防护范围与解锁](docs/port-traffic-dog-README.md#security)
+**安全检查**　主控和各设备升级到 1.9 后，在对应服务器执行 `dog security status`。发现异常时用 `dog security lock` 暂停本机 Telegram 收发、Webhook 和设备代理。[防护范围与解锁](docs/port-traffic-dog-README.md#security)
 
 <a id="botfather"></a>
 
@@ -73,10 +65,10 @@ cancel - 取消当前输入
 ### 接入远程设备
 
 1. 私聊机器人，打开 `/devices` → **添加设备**，或发送 `/adddevice hk 192.0.2.10 22`。将示例中的设备名、地址和 SSH 端口换成自己的。
-2. 点击 **复制接入命令**，在目标机的 root 终端执行。目标机需允许 root 通过 SSH 公钥登录。命令会自动安装流量狗并配置专用密钥。
+2. 点击 **复制接入命令**，在目标机的 root 终端执行。目标机需允许 root 通过 SSH 公钥登录。本地模式需预装新版流量狗，在线接入需在当前目录准备已校验的 `install.sh`。
 3. 在 **5 分钟内**把目标机输出的 `DOG1.` 开头的整行配对码发回私聊，点 **打开设备**。
 
-目标机已安装流量狗，且主控已配置 SSH 密钥并核验过主机身份时，第 1 步后可点 **已有 SSH 授权，直接添加**。请勿在聊天中发送密码、私钥或 Bot Token。[接入条件与排障](docs/port-traffic-dog-README.md#devices)
+目标机已安装流量狗，且主控已配置 SSH 密钥并核验过主机身份时，第 1 步后可点 **已有 SSH 授权，直接添加**。已有授权可能授予完整 root 权限，优先使用专用密钥配对。请勿在聊天中发送密码、私钥或 Bot Token。[接入条件与排障](docs/port-traffic-dog-README.md#devices)
 
 ### 管理员私聊速查
 
@@ -99,11 +91,7 @@ cancel - 取消当前输入
 
 例如，发送 `/realm hk add 8443 example.org 443 tcp` 会预览在设备 `hk` 上从 `8443` 到 `example.org:443` 的 TCP 转发。确认后生效，若服务已停止，请再点 **启动 Realm**。[转发命令与示例](docs/port-traffic-dog-README.md#realm-control)
 
-也可在目标机的 root 终端安装。
-
-```bash
-curl -q -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/xwPF.sh | bash -s install
-```
+也可在目标机已校验的完整包或 xwPF 包目录中执行 `bash ./xwPF.sh install`。
 
 运行 `pf`，选择 **2 → 2** 添加转发规则。隧道、负载均衡、链路测试和离线安装见 [Realm 指南](docs/realm.md)。
 

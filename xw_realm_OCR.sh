@@ -7,9 +7,7 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
-WHITE='\033[1;37m'
 NC='\033[0m'
-SCRIPT_VERSION="1.1.0"
 
 get_gmt8_time() {
     TZ='GMT-8' date "$@"
@@ -19,10 +17,14 @@ get_gmt8_time() {
 # 生成唯一ID
 generate_rule_id() {
     # 基于已生成的文件数量生成临时ID
-    local existing_count=$(ls -1 "$OUTPUT_DIR"/rule-*.conf 2>/dev/null | wc -l)
+    local existing_count
+    existing_count=$(ls -1 "$OUTPUT_DIR"/rule-*.conf 2>/dev/null | wc -l)
     echo $((existing_count + 1))
 }
 
+source /usr/local/bin/lib/core.sh || exit 1
+check_root
+umask 077
 # 配置路径定义
 CONFIG_DIR="/etc/realm"
 RULES_DIR="${CONFIG_DIR}/rules"
@@ -40,11 +42,11 @@ echo ""
 
 # 确保工作目录存在
 if ! pwd >/dev/null 2>&1; then
-    cd /tmp
+    cd / || exit 1
 fi
 
 # 输入配置文件路径
-read -p "请输入配置文件的完整路径：" CONFIG_FILE
+read -r -p "请输入配置文件的完整路径：" CONFIG_FILE
 echo ""
 
 if [ -z "$CONFIG_FILE" ]; then
@@ -66,8 +68,11 @@ if [ "$file_ext" != "json" ] && [ "$file_ext" != "toml" ]; then
 fi
 
 # 创建临时目录用于处理
-OUTPUT_DIR="/tmp/realm_import_$$"
-mkdir -p "$OUTPUT_DIR"
+OUTPUT_DIR=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$OUTPUT_DIR"' EXIT
+cp -- "$CONFIG_FILE" "$OUTPUT_DIR/input" || exit 1
+CONFIG_FILE="$OUTPUT_DIR/input.$file_ext"
+mv "$OUTPUT_DIR/input" "$CONFIG_FILE" || exit 1
 
 echo -e "${YELLOW}正在识别配置文件...${NC}"
 
@@ -195,6 +200,7 @@ parse_transport_config() {
 process_json() {
     local json_file="$1"
 
+    python3 -I -B "$XWPF_HELPER" ocr "$json_file" || return 1
     # 检查是否有endpoints字段
     if ! jq -e '.endpoints' "$json_file" >/dev/null 2>&1; then
         echo "错误: 配置文件中未找到endpoints字段"
@@ -202,7 +208,8 @@ process_json() {
     fi
 
     # 获取endpoints数组长度
-    local endpoint_count=$(jq '.endpoints | length' "$json_file")
+    local endpoint_count
+    endpoint_count=$(jq '.endpoints | length' "$json_file")
     if [ "$endpoint_count" -eq 0 ]; then
         echo "错误: endpoints数组为空"
         return 1
@@ -212,11 +219,12 @@ process_json() {
 
     # 处理每个endpoint
     for i in $(seq 0 $((endpoint_count - 1))); do
-        local endpoint=$(jq ".endpoints[$i]" "$json_file")
+        local endpoint
+        endpoint=$(jq ".endpoints[$i]" "$json_file")
 
         # 重置变量（避免污染）
         local listen="" remote="" extra_remotes="" balance="" listen_transport="" remote_transport=""
-        local rule_role="" rule_name="" listen_ip="" listen_port="" remote_host="" remote_port=""
+        local rule_role="" rule_name="" listen_ip="" listen_port=""
         local transport_to_parse="" security_level="" tls_server_name="" ws_path="" ws_host=""
         local protocol=""
 
@@ -267,8 +275,6 @@ process_json() {
         local listen_port="${listen##*:}"
 
         # 解析remote地址和端口
-        local remote_host="${remote%:*}"
-        local remote_port="${remote##*:}"
 
         # 判断规则角色
         local rule_role="1"  # 默认中转服务器
@@ -292,7 +298,8 @@ process_json() {
         fi
 
         # 解析transport参数
-        local transport_result=$(parse_transport_config "$transport_to_parse" "$rule_role")
+        local transport_result
+        transport_result=$(parse_transport_config "$transport_to_parse" "$rule_role")
         local security_level tls_server_name ws_path ws_host
         IFS='|' read -r security_level tls_server_name ws_path ws_host <<< "$transport_result"
 
@@ -332,7 +339,8 @@ process_json() {
         # 为每个目标创建独立的规则文件（与主脚本兼容）
         local target_index=0
         for target in "${all_targets[@]}"; do
-            local rule_id=$(generate_rule_id)
+            local rule_id
+            rule_id=$(generate_rule_id)
             local rule_file="$OUTPUT_DIR/rule-$rule_id.conf"
 
             # 解析目标地址和端口
@@ -362,66 +370,21 @@ process_json() {
                 fi
             fi
 
-            cat > "$rule_file" << RULE_EOF
-RULE_ID=$rule_id
-RULE_NAME="$rule_name"
-RULE_ROLE="$rule_role"
-SECURITY_LEVEL="$security_level"
-LISTEN_PORT="$listen_port"
-LISTEN_IP="$listen_ip"
-ENABLED="true"
-CREATED_TIME="$(get_gmt8_time '+%Y-%m-%d %H:%M:%S')"
-RULE_NOTE=""
-
-# 负载均衡配置
-BALANCE_MODE="$rule_balance_mode"
-TARGET_STATES="$rule_target_states"
-WEIGHTS="$rule_weights"
-
-# 故障转移配置
-FAILOVER_ENABLED="false"
-HEALTH_CHECK_INTERVAL="4"
-FAILURE_THRESHOLD="2"
-SUCCESS_THRESHOLD="2"
-CONNECTION_TIMEOUT="3"
-
-# MPTCP配置
-MPTCP_MODE="off"
-
-# Proxy配置
-PROXY_MODE="off"
-
-# 转发协议
-PROTOCOL="$protocol"
-RULE_EOF
-
-            if [ "$rule_role" = "1" ]; then
-                # 中转服务器字段（使用主脚本的标准格式）
-                cat >> "$rule_file" << RULE_EOF
-
-# 中转服务器配置
-THROUGH_IP="::"
-REMOTE_HOST="$target_host"
-REMOTE_PORT="$target_port"
-TLS_SERVER_NAME="$tls_server_name"
-TLS_CERT_PATH=""
-TLS_KEY_PATH=""
-WS_PATH="$ws_path"
-WS_HOST="$ws_host"
-RULE_EOF
+            local -a destination
+            if [[ $rule_role == 1 ]]; then
+                destination=(THROUGH_IP "::" REMOTE_HOST "$target_host" REMOTE_PORT "$target_port")
             else
-                # 服务端服务器字段（使用主脚本的标准格式）
-                cat >> "$rule_file" << RULE_EOF
-
-# 服务端服务器配置
-FORWARD_TARGET="$target"
-TLS_SERVER_NAME="$tls_server_name"
-TLS_CERT_PATH=""
-TLS_KEY_PATH=""
-WS_PATH="$ws_path"
-WS_HOST="$ws_host"
-RULE_EOF
+                destination=(FORWARD_TARGET "$target")
             fi
+            write_rule "$rule_file" \
+                TLS_SERVER_NAME "$tls_server_name" WS_PATH "$ws_path" WS_HOST "$ws_host" \
+                RULE_ID "$rule_id" RULE_NAME "$rule_name" RULE_ROLE "$rule_role" \
+                SECURITY_LEVEL "$security_level" LISTEN_PORT "$listen_port" LISTEN_IP "$listen_ip" \
+                ENABLED "true" CREATED_TIME "$(get_gmt8_time '+%Y-%m-%d %H:%M:%S')" RULE_NOTE "" \
+                BALANCE_MODE "$rule_balance_mode" TARGET_STATES "$rule_target_states" WEIGHTS "$rule_weights" \
+                FAILOVER_ENABLED "false" HEALTH_CHECK_INTERVAL "4" FAILURE_THRESHOLD "2" \
+                SUCCESS_THRESHOLD "2" CONNECTION_TIMEOUT "3" MPTCP_MODE "off" \
+                PROXY_MODE "off" PROTOCOL "$protocol" "${destination[@]}" || return 1
 
             # 构建显示信息
             local targets_display="$target_host:$target_port"
@@ -440,14 +403,15 @@ RULE_EOF
 # 处理TOML格式
 process_toml() {
     local toml_file="$1"
-    local temp_json="/tmp/realm_toml_$$.json"
+    local temp_json
+    temp_json=$(mktemp "$OUTPUT_DIR/input.XXXXXXXX") || return 1
 
     if ! command -v python3 >/dev/null 2>&1; then
         echo "需要Python3转换TOML格式或手动转换成json格式"
         return 1
     fi
 
-    python3 << 'EOF' "$toml_file" "$temp_json"
+    python3 -I -B - << 'EOF' "$toml_file" "$temp_json"
 import sys, json
 toml_file, json_file = sys.argv[1], sys.argv[2]
 
@@ -524,7 +488,7 @@ fi
 echo -e "${BLUE}识别到 $rule_count 个转发规则:${NC}"
 for rule_file in "$OUTPUT_DIR"/rule-*.conf; do
     if [ -f "$rule_file" ]; then
-        source "$rule_file"
+        read_rule_file "$rule_file" || exit 1
 
         # 设置全局变量TLS_SERVER_NAME（ws_tls模式需要）
         TLS_SERVER_NAME="$TLS_SERVER_NAME"
@@ -579,7 +543,7 @@ echo ""
 echo -e "${RED}警告: 导入操作将清空现有规则并导入新配置！${NC}"
 echo -e "${YELLOW}这是初始化导入，会删除所有现有的转发规则${NC}"
 echo ""
-read -p "确认清空现有规则并导入新配置？(y/n): " confirm
+read -r -p "确认清空现有规则并导入新配置？(y/n): " confirm
 if ! echo "$confirm" | grep -qE "^[Yy]$"; then
     echo -e "${BLUE}已取消导入操作${NC}"
     rm -rf "$OUTPUT_DIR"
@@ -589,28 +553,13 @@ fi
 echo ""
 echo -e "${YELLOW}正在清空现有规则...${NC}"
 
-if [ -d "$RULES_DIR" ]; then
-    rm -rf "$RULES_DIR"/*
-    echo -e "${GREEN}✓${NC} 已清空现有规则"
-fi
+[[ $RULES_DIR == "$CONFIG_DIR/rules" ]] || exit 1
+stage=$(mktemp -d "$CONFIG_DIR/.rules.XXXXXXXX") || exit 1
+install -m 600 "$OUTPUT_DIR"/rule-*.conf "$stage/" || { rm -rf "$stage"; exit 1; }
+replace_rules_dir "$stage" || exit 1
+imported_count=$rule_count
 
-mkdir -p "$RULES_DIR"
-
-echo -e "${YELLOW}正在导入新配置...${NC}"
-
-imported_count=0
-for rule_file in "$OUTPUT_DIR"/rule-*.conf; do
-    if [ -f "$rule_file" ]; then
-        rule_name=$(basename "$rule_file")
-        cp "$rule_file" "$RULES_DIR/"
-        imported_count=$((imported_count + 1))
-        echo -e "${GREEN}✓${NC} 导入规则文件: $rule_name"
-    fi
-done
-
-rm -rf "$OUTPUT_DIR"
-
-if [ $imported_count -gt 0 ]; then
+if [ "$imported_count" -gt 0 ]; then
     echo -e "${GREEN}✓ realm配置导入成功，共导入 $imported_count 个规则${NC}"
     echo ""
     echo -e "${YELLOW}正在重启服务并优化规则排序...${NC}"

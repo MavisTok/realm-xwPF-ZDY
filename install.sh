@@ -7,7 +7,9 @@ export DEBIAN_FRONTEND=noninteractive
 base=/opt/port-traffic-dog
 config=/etc/port-traffic-dog
 entry=/usr/local/bin/dog
-repo=https://codeload.github.com/MavisTok/realm-xwPF-ZDY/tar.gz/refs/heads/main
+repo=https://github.com/MavisTok/realm-xwPF-ZDY/releases/download
+tag=''
+digest=''
 work=''
 stage=''
 die() { echo "安装失败：$*" >&2; exit 1; }
@@ -45,15 +47,16 @@ install_dependencies() {
 }
 
 download() {
+    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $digest =~ ^[0-9a-f]{64}$ ]] ||
+        die '请指定可信版本和 SHA256，或在已验证的发布包中使用 --local'
     work=$(mktemp -d)
-    echo '从 MavisTok/realm-xwPF-ZDY 的 main 分支下载端口流量狗…'
-    curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 12 --max-time 120 \
-        "$repo" -o "$work/main.tgz"
-    local prefix=realm-xwPF-ZDY-main
-    tar -xzf "$work/main.tgz" --no-same-owner -C "$work" --strip-components=1 \
-        "$prefix/install.sh" "$prefix/port-traffic-dog.sh" "$prefix/notifications"
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 2 --connect-timeout 12 --max-time 120 \
+        "$repo/$tag/port-traffic-dog.tar.gz" -o "$work/dog.tgz"
+    (cd "$work" && printf '%s  dog.tgz\n' "$digest" | sha256sum -c - >/dev/null) ||
+        die '发布包 SHA256 校验失败'
+    tar -xzf "$work/dog.tgz" --no-same-owner --no-same-permissions -C "$work"
     [[ -f $work/install.sh && ! -L $work/install.sh ]] || die '下载包不完整'
-    bash -n "$work/install.sh"
+    printf '%s %s\n' "$tag" "$digest" > "$work/release.pin"
     bash "$work/install.sh" --local "$@"
 }
 
@@ -79,8 +82,11 @@ deploy() {
             "$config/config.json" >/dev/null || die '已有配置损坏或监控表不兼容，未覆盖'
     fi
     stage=$(mktemp -d "$base/releases/dog.XXXXXXXX")
-    mkdir "$stage/notifications"
-    for file in install.sh port-traffic-dog.sh notifications/{install-singbox,telegram,telegram-http,telegram-control,telegram-menu,telegram-node,telegram-users,webhook}.sh notifications/{maintenance,singbox_node,device,realm_control,pairing,upgrade,telegram_guard}.py; do
+    mkdir "$stage/notifications" "$stage/lib"
+    if [[ -f $src/release.pin && ! -L $src/release.pin ]]; then
+        install -m 600 "$src/release.pin" "$stage/release.pin"
+    fi
+    for file in install.sh port-traffic-dog.sh xwPF.sh xwFailover.sh xw_realm_OCR.sh speedtest.sh lib/{core,realm,rules,server,ui}.sh lib/safe_config.py notifications/{install-singbox,telegram,telegram-http,telegram-control,telegram-menu,telegram-node,telegram-users,webhook}.sh notifications/{outbound,maintenance,singbox_node,device,realm_control,pairing,upgrade,telegram_guard}.py; do
         [[ -s $src/$file && ! -L $src/$file ]] || die "缺少模块 $file"
         install -m 700 "$src/$file" "$stage/$file"
         case $file in
@@ -123,6 +129,17 @@ main() {
     [[ -f /etc/debian_version && -d /run/systemd/system ]] || die '需要使用 systemd 的 Debian 或 Ubuntu'
     local local_install=false
     if [[ ${1:-} == --local ]]; then local_install=true; shift; fi
+    if [[ $local_install == false ]]; then
+        if [[ ${1:-} == --release && $# -ge 3 ]]; then
+            tag=$2 digest=$3
+            shift 3
+        else
+            [[ -f $config/release.pin && ! -L $config/release.pin && $(stat -c '%u:%g:%a' "$config/release.pin") == 0:0:600 ]] ||
+                die '缺少可信发布目标，请先设置 /etc/port-traffic-dog/release.pin (root:root 0600)'
+            read -r tag digest < "$config/release.pin" || die '无法读取发布目标'
+            printf '%s %s\n' "$tag" "$digest" | cmp -s - "$config/release.pin" || die '发布目标必须为单行版本号和摘要'
+        fi
+    fi
     if [[ ${1:-} == --join ]]; then
         [[ $# == 3 && $2 =~ ^[0-9]{10}$ && $3 =~ ^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$ ]] ||
             die '接入参数无效，请在 Telegram 中重新生成命令'
@@ -130,7 +147,7 @@ main() {
         now=$(date +%s)
         (( 10#$2 > now && 10#$2 <= now + 330 )) || die '接入命令已过期，请校时并重新添加设备'
     else
-        [[ $# == 0 || ( $# == 1 && $1 == --dog-only ) ]] || die '用法：bash install.sh [--local] [--dog-only | --join 截止时间 公钥]'
+        [[ $# == 0 || ( $# == 1 && $1 == --dog-only ) ]] || die '用法：bash install.sh [--local | --release vX.Y.Z SHA256] [--dog-only | --join 截止时间 公钥]'
     fi
     if [[ $local_install == true ]]; then
         install_dependencies

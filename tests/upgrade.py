@@ -26,6 +26,12 @@ class UpgradeTests(unittest.TestCase):
             source.mkdir()
             (source/'port-traffic-dog.sh').write_text(f'readonly SCRIPT_VERSION="1.{number}.0"')
         (base/'current').symlink_to(base/'1')
+        pin = base/'release.pin'
+        pin.write_text('v1.2.0 ' + 'a'*64)
+        pin.chmod(0o600)
+        patcher = patch.object(u, 'PIN', pin)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.state = base/'maintenance.json'
 
     def test_status_preview_confirm_and_replay(self):
@@ -47,7 +53,7 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(u.Refused):
                 u.worker('wrong')
             def switched(argv, **kwargs):
-                if argv[-1] == 'upgrade':
+                if argv[-1] == '--dog-only':
                     (u.BASE/'current').unlink()
                     (u.BASE/'current').symlink_to(u.BASE/'2')
             run.side_effect = switched
@@ -56,6 +62,32 @@ class UpgradeTests(unittest.TestCase):
             self.assertIn('已完成', u.handle('version', 'preview')['text'])
             with self.assertRaises(u.Refused):
                 u.handle('upgrade', preview['revision'])
+
+    def test_changed_target_stops_confirmation_and_worker(self):
+        first = u.handle('upgrade', 'preview')['revision']
+        u.PIN.write_text('v1.3.0 ' + 'b'*64 + '\n')
+        with patch.object(u.subprocess, 'run') as run:
+            with self.assertRaises(u.Refused):
+                u.handle('upgrade', first)
+            run.assert_not_called()
+            u.handle('upgrade', u.handle('upgrade', 'preview')['revision'])
+            token = json.loads(self.state.read_bytes())['id']
+            run.reset_mock()
+            u.PIN.write_text('v1.3.0 ' + 'c'*64 + '\n')
+            with self.assertRaises(u.Refused):
+                u.worker(token)
+            run.assert_not_called()
+            self.assertEqual(json.loads(self.state.read_bytes())['state'], 'failed')
+
+    def test_pin_required_and_private(self):
+        for data, mode in [('main ' + 'd'*64, 0o600), ('v1.3.0 ' + 'd'*64, 0o644)]:
+            u.PIN.write_text(data)
+            u.PIN.chmod(mode)
+            with self.assertRaises(u.Refused):
+                u.handle('upgrade', 'preview')
+        u.PIN.unlink()
+        with self.assertRaises(u.Refused):
+            u.handle('upgrade', 'preview')
 
     def test_failures(self):
         rev = u.handle('upgrade', 'preview')['revision']

@@ -1,7 +1,37 @@
 #!/bin/bash
+# Shared profile variables are read by the modules loaded after core.sh.
+# shellcheck disable=SC2034
 
-SCRIPT_VERSION="v2.3.3"
+SCRIPT_VERSION="v2.3.4"
 REALM_VERSION="v2.9.6"
+REALM_SHA256_x86_64="b1cc335547bea8bb2a88178bef12ec7f2363e36200e7ea1d4e1e67627929bf65"
+REALM_SHA256_aarch64="f4c0318dd86854da483dcb7645b4f39cae2cc3f91c688fef969d53220b949488"
+REALM_SHA256_armv7="ceedaf367c78f911eac227b2b88b3132f964d05a8b71f7a6a7e429dc78ec1862"
+REALM_SHA256_arm="2e83ca031a96aa171df45f9d929807cd8d2671384698ae2ab54a62d6c347c48c"
+
+XWPF_HELPER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/safe_config.py"
+parse_kv_file() {
+    local fields key value
+    fields=$(python3 -I -B "$XWPF_HELPER" "${2:-rule}" "$1") || return 1
+    # The helper emits every key from one fixed schema, including absent optional fields.
+    while IFS= read -r value; do
+        key=${value%%=*}
+        [[ $key =~ ^[A-Z][A-Z0-9_]*$ ]] || return 1
+        printf -v "$key" '%s' "${value#*=}"
+    done <<< "$fields"
+}
+
+read_rule_file() {
+    parse_kv_file "$1" || return 1
+    MPTCP_MODE="${MPTCP_MODE:-off}"
+    PROXY_MODE="${PROXY_MODE:-off}"
+    PROTOCOL="${PROTOCOL:-both}"
+}
+
+write_rule() { python3 -I -B "$XWPF_HELPER" create "$@"; }
+edit_rule() { python3 -I -B "$XWPF_HELPER" edit "$@"; }
+safe_extract_tar() { python3 -I -B "$XWPF_HELPER" extract "$1" "$2" realm; }
+
 
 NAT_LISTEN_PORT=""
 NAT_LISTEN_IP=""
@@ -21,7 +51,7 @@ WS_HOST=""
 RULE_ID=""
 RULE_NAME=""
 
-REQUIRED_TOOLS=("curl" "wget" "tar" "grep" "cut" "bc" "jq")
+REQUIRED_TOOLS=("python3" "curl" "wget" "tar" "grep" "cut" "bc" "jq")
 
 # 系统标识（由 detect_system 设置）
 DISTRO=""        # debian | alpine | centos
@@ -40,7 +70,7 @@ init_rule_field() {
     for rule_file in "${RULES_DIR}"/rule-*.conf; do
         if [ -f "$rule_file" ]; then
             if ! grep -q "^${field_name}=" "$rule_file"; then
-                echo "${field_name}=\"${default_value}\"" >> "$rule_file"
+                edit_rule "$rule_file" "$field_name" "$default_value" || return 1
             fi
         fi
     done
@@ -87,16 +117,17 @@ SHORT_MAX_TIMEOUT=7
 
 # 生成network配置
 generate_network_config() {
-    local config_file="/etc/realm/config.json"
+    local config_file="$CONFIG_PATH"
     local base_network='{
         "no_tcp": false,
         "use_udp": true
     }'
 
     if [ -f "$config_file" ]; then
-        local existing_proxy=$(jq -r '.network | {send_proxy, send_proxy_version, accept_proxy, accept_proxy_timeout} | to_entries | map(select(.value != null)) | from_entries' "$config_file" 2>/dev/null || echo "{}")
+        local existing_proxy
+        existing_proxy=$(jq -r '.network | {send_proxy, send_proxy_version, accept_proxy, accept_proxy_timeout} | to_entries | map(select(.value != null)) | from_entries' "$config_file" 2>/dev/null || echo "{}")
         if [ -n "$existing_proxy" ] && [ "$existing_proxy" != "{}" ] && [ "$existing_proxy" != "null" ]; then
-            echo "$base_network" | jq ". + $existing_proxy" 2>/dev/null || echo "$base_network"
+            echo "$base_network" | jq --argjson proxy "$existing_proxy" '. + $proxy' 2>/dev/null || echo "$base_network"
             return
         fi
     fi
@@ -108,18 +139,31 @@ generate_complete_config() {
     local endpoints="$1"
     local config_path="${2:-$CONFIG_PATH}"
 
-    local network_config=$(generate_network_config)
+    local network_config
+    network_config=$(generate_network_config)
     if [ -z "$network_config" ]; then
         network_config='{"no_tcp": false, "use_udp": true}'
     fi
 
-    cat > "$config_path" <<EOF
+    local tmp
+    tmp=$(mktemp "$config_path.XXXXXXXX") || return 1
+    cat > "$tmp" <<EOF || return 1
 {
     "network": $network_config,
     "endpoints": [$endpoints
     ]
 }
 EOF
+    publish_realm_config "$tmp" "$config_path"
+}
+
+publish_realm_config() {
+    local tmp=$1 dst=$2
+    jq -e '.endpoints | type=="array"' "$tmp" >/dev/null || { rm -f "$tmp"; return 1; }
+    if [[ $INIT_SYSTEM == systemd && -f $SYSTEMD_PATH ]] && grep -Fxq 'User=realm' "$SYSTEMD_PATH"; then
+        chown root:realm "$tmp" && chmod 640 "$tmp" || return 1
+    fi
+    mv -f -- "$tmp" "$dst"
 }
 
 check_root() {
@@ -207,7 +251,7 @@ manage_dependencies() {
         if [ "$mode" = "check" ]; then
             echo -e "${RED}错误: 缺少必备工具: ${missing_tools[*]}${NC}"
             echo -e "${YELLOW}请先选择菜单选项1进行安装，或手动运行安装命令:${NC}"
-            echo -e "${BLUE}curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/xwPF.sh | sudo bash -s install${NC}"
+            echo -e "${BLUE}请用已校验的 xwPF 发布包执行 bash xwPF.sh install${NC}"
             exit 1
         elif [ "$mode" = "install" ]; then
             echo -e "${YELLOW}需要安装以下工具: ${missing_tools[*]}${NC}"
@@ -229,17 +273,17 @@ check_dependencies() {
 get_public_ip() {
     local ip_type="$1"
     local ip=""
-    local curl_opts=""
+    local -a curl_opts=()
 
-    [ "$ip_type" = "ipv6" ] && curl_opts="-6"
+    [ "$ip_type" = "ipv6" ] && curl_opts=(-6)
 
-    ip=$(curl -s --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT $curl_opts https://ipinfo.io/ip 2>/dev/null | tr -d '\n\r ')
+    ip=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT "${curl_opts[@]}" https://ipinfo.io/ip 2>/dev/null | tr -d '\n\r ')
     if [ -n "$ip" ] && [[ "$ip" =~ ^[0-9a-fA-F.:]+$ ]]; then
         echo "$ip"
         return 0
     fi
 
-    ip=$(curl -s --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT $curl_opts https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep "ip=" | cut -d'=' -f2 | tr -d '\n\r ')
+    ip=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT "${curl_opts[@]}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep "ip=" | cut -d'=' -f2 | tr -d '\n\r ')
     if [ -n "$ip" ] && [[ "$ip" =~ ^[0-9a-fA-F.:]+$ ]]; then
         echo "$ip"
         return 0
@@ -253,7 +297,8 @@ check_port_usage() {
     local port="$1"
     [ -z "$port" ] && return 0
 
-    local output=$(ss -tulnp 2>/dev/null | grep ":${port} ")
+    local output
+    output=$(ss -tulnp 2>/dev/null | grep ":${port} ")
     [ -z "$output" ] && return 0
 
     if echo "$output" | grep -q "realm"; then
@@ -265,7 +310,7 @@ check_port_usage() {
     echo -e "${BLUE}占用进程信息:${NC}"
     echo "$output" | sed 's/^/  /'
 
-    read -p "是否继续配置？(y/n): " ans
+    read -r -p "是否继续配置？(y/n): " ans
     [[ "$ans" =~ ^[Yy]$ ]] || { echo "配置已取消"; exit 1; }
     return 0
 }
@@ -275,14 +320,13 @@ check_connectivity() {
     local port="$2"
     local timeout="${3:-3}"
 
-    [ -z "$target" ] || [ -z "$port" ] && return 1
-
-    # bash /dev/tcp（全平台通用）
-    timeout "$timeout" bash -c "echo >/dev/tcp/$target/$port" 2>/dev/null
+    validate_single_address "$target" && validate_port "$port" || return 1
+    [[ $timeout =~ ^[1-9][0-9]{0,3}$ ]] || return 1
+    timeout "$timeout" bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$target" "$port" 2>/dev/null
 }
 
 validate_port() {
-    [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+    [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
 }
 
 validate_ports() {
@@ -367,26 +411,26 @@ get_transport_config() {
             local ws_path_param="${ws_path:-/ws}"
             local ws_host_param="${ws_host:-$DEFAULT_SNI_DOMAIN}"
             if [ "$role" = "1" ]; then
-                echo '"remote_transport": "ws;host='$ws_host_param';path='$ws_path_param'"'
+                echo '"remote_transport": "ws;host='"$ws_host_param"';path='"$ws_path_param"'"'
             elif [ "$role" = "2" ]; then
-                echo '"listen_transport": "ws;host='$ws_host_param';path='$ws_path_param'"'
+                echo '"listen_transport": "ws;host='"$ws_host_param"';path='"$ws_path_param"'"'
             fi
             ;;
         "tls_self")
             local sni_name="${tls_server_name:-$DEFAULT_SNI_DOMAIN}"
             if [ "$role" = "1" ]; then
-                echo '"remote_transport": "tls;sni='$sni_name';insecure"'
+                echo '"remote_transport": "tls;sni='"$sni_name"';insecure"'
             elif [ "$role" = "2" ]; then
-                echo '"listen_transport": "tls;servername='$sni_name'"'
+                echo '"listen_transport": "tls;servername='"$sni_name"'"'
             fi
             ;;
         "tls_ca")
             if [ "$role" = "1" ]; then
                 local sni_name="${tls_server_name:-$DEFAULT_SNI_DOMAIN}"
-                echo '"remote_transport": "tls;sni='$sni_name'"'
+                echo '"remote_transport": "tls;sni='"$sni_name"'"'
             elif [ "$role" = "2" ]; then
                 if [ -n "$cert_path" ] && [ -n "$key_path" ]; then
-                    echo '"listen_transport": "tls;cert='$cert_path';key='$key_path'"'
+                    echo '"listen_transport": "tls;cert='"$cert_path"';key='"$key_path"'"'
                 else
                     echo ""
                 fi
@@ -397,9 +441,9 @@ get_transport_config() {
             local ws_path_param="${ws_path:-/ws}"
             local sni_name="${tls_server_name:-$DEFAULT_SNI_DOMAIN}"
             if [ "$role" = "1" ]; then
-                echo '"remote_transport": "ws;host='$ws_host_param';path='$ws_path_param';tls;sni='$sni_name';insecure"'
+                echo '"remote_transport": "ws;host='"$ws_host_param"';path='"$ws_path_param"';tls;sni='"$sni_name"';insecure"'
             elif [ "$role" = "2" ]; then
-                echo '"listen_transport": "ws;host='$ws_host_param';path='$ws_path_param';tls;servername='$sni_name'"'
+                echo '"listen_transport": "ws;host='"$ws_host_param"';path='"$ws_path_param"';tls;servername='"$sni_name"'"'
             fi
             ;;
         "ws_tls_ca")
@@ -407,10 +451,10 @@ get_transport_config() {
             local ws_path_param="${ws_path:-/ws}"
             if [ "$role" = "1" ]; then
                 local sni_name="${tls_server_name:-$DEFAULT_SNI_DOMAIN}"
-                echo '"remote_transport": "ws;host='$ws_host_param';path='$ws_path_param';tls;sni='$sni_name'"'
+                echo '"remote_transport": "ws;host='"$ws_host_param"';path='"$ws_path_param"';tls;sni='"$sni_name"'"'
             elif [ "$role" = "2" ]; then
                 if [ -n "$cert_path" ] && [ -n "$key_path" ]; then
-                    echo '"listen_transport": "ws;host='$ws_host_param';path='$ws_path_param';tls;cert='$cert_path';key='$key_path'"'
+                    echo '"listen_transport": "ws;host='"$ws_host_param"';path='"$ws_path_param"';tls;cert='"$cert_path"';key='"$key_path"'"'
                 else
                     echo ""
                 fi
@@ -420,4 +464,17 @@ get_transport_config() {
             echo ""
             ;;
     esac
+}
+
+replace_rules_dir() {
+    local stage=$1 previous
+    [[ ! -L $RULES_DIR && -d $stage && ! -L $stage ]] || return 1
+    previous=$(mktemp -d "$CONFIG_DIR/.previous.XXXXXXXX") || return 1
+    if [[ -d $RULES_DIR ]]; then mv "$RULES_DIR" "$previous/rules" || return 1; fi
+    if ! mv "$stage" "$RULES_DIR"; then
+        [[ ! -d $previous/rules ]] || mv "$previous/rules" "$RULES_DIR"
+        return 1
+    fi
+    rm -rf -- "$previous"
+    rm -f -- "$CONFIG_DIR/health/health_status.conf"
 }

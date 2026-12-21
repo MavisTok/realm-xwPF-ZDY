@@ -1,0 +1,47 @@
+name: Security and release
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check shell and run offline tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y shellcheck bc jq
+          bash tests/check.sh
+      - name: Check deterministic packages
+        run: |
+          python3 -I tools/package.py
+          cp dist/SHA256SUMS "$RUNNER_TEMP/sums"
+          python3 -I tools/package.py
+          (cd dist && sha256sum -c "$RUNNER_TEMP/sums")
+
+  release:
+    needs: test
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -I tools/package.py "$GITHUB_REF_NAME"
+          (cd dist && sha256sum -c SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            dist/install.sh dist/port-traffic-dog.tar.gz dist/xwPF.tar.gz dist/SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}

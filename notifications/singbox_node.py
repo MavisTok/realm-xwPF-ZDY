@@ -36,11 +36,25 @@ def encode(data):
     return (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode()
 
 
+def service_permissions(stream, path):
+    # Only active service JSON shares the dedicated directory group. SSH keys,
+    # paused nodes, temporary previews and dog configuration stay owner-only.
+    if path == Path('/etc/realm/config.json') or (
+            path.parent == Path('/etc/sing-box/conf') and path.suffix == '.json'):
+        import grp
+        service = 'realm' if path.parent.name == 'realm' else 'sing-box'
+        gid = path.parent.stat().st_gid
+        if gid and grp.getgrgid(gid).gr_name == service:
+            os.fchown(stream.fileno(), 0, gid)
+            os.fchmod(stream.fileno(), 0o640)
+
+
 def write(path, data):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         tmp = Path(f.name)
         try:
             f.write(data)
+            service_permissions(f, path)
             f.flush()
             os.fsync(f.fileno())
             os.replace(tmp, path)
@@ -460,6 +474,7 @@ def lifecycle(config, actor, since, op, port, proto, expected):
             # 原子创建且禁止覆盖同名文件。
             with tempfile.NamedTemporaryFile(dir=dest.parent) as f:
                 f.write(data)
+                service_permissions(f, dest)
                 f.flush()
                 os.fsync(f.fileno())
                 os.link(f.name, dest)

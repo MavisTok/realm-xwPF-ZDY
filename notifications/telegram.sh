@@ -9,7 +9,8 @@ if [[ -z "${TELEGRAM_MAX_RETRIES:-}" ]]; then
 fi
 
 telegram_is_enabled() {
-    local enabled=$(jq -r '.notifications.telegram.enabled // false' "$CONFIG_FILE")
+    local enabled
+    enabled=$(jq -r '.notifications.telegram.enabled // false' "$CONFIG_FILE")
     [ "$enabled" = "true" ]
 }
 
@@ -38,7 +39,7 @@ send_telegram_message() {
     local retry_count=0
 
     # 重试机制；text 用 --data-urlencode 整体编码，备注里的 & + % 换行等才不会被表单解析破坏
-    while [ $retry_count -le $TELEGRAM_MAX_RETRIES ]; do
+    while [ $retry_count -le "$TELEGRAM_MAX_RETRIES" ]; do
         local response
         if response=$(tg_http "$api_host" "$bot_token" sendMessage "$TELEGRAM_MAX_TIMEOUT" \
             -d "chat_id=$chat_id" --data-urlencode "text=$message" -d parse_mode=HTML) &&
@@ -52,7 +53,7 @@ send_telegram_message() {
         fi
 
         retry_count=$((retry_count + 1))
-        if [ $retry_count -le $TELEGRAM_MAX_RETRIES ]; then
+        if [ $retry_count -le "$TELEGRAM_MAX_RETRIES" ]; then
             sleep 2  # 避免频繁请求被限流
         fi
     done
@@ -63,14 +64,17 @@ send_telegram_message() {
 
 # 标准通知接口：主脚本通过此函数调用Telegram通知
 telegram_send_status_notification() {
-    local status_enabled=$(jq -r '.notifications.telegram.status_notifications.enabled // false' "$CONFIG_FILE")
+    local status_enabled
+    status_enabled=$(jq -r '.notifications.telegram.status_notifications.enabled // false' "$CONFIG_FILE")
     if [ "$status_enabled" != "true" ]; then
         log_notification "Telegram状态通知未启用"
         return 1
     fi
 
-    local server_name=$(jq -r '.notifications.telegram.server_name // ""' "$CONFIG_FILE" 2>/dev/null || echo "$(hostname)")
-    local message=$(format_status_message "$server_name")
+    local server_name
+    server_name=$(jq -r '.notifications.telegram.server_name // ""' "$CONFIG_FILE" 2>/dev/null || echo "$(hostname)")
+    local message
+    message=$(format_status_message "$server_name")
     if send_telegram_message "$message"; then
         log_notification "Telegram状态通知发送成功"
         return 0
@@ -109,8 +113,10 @@ telegram_test() {
 
 telegram_configure() {
     while true; do
-        local status_notifications_enabled=$(jq -r '.notifications.telegram.status_notifications.enabled // false' "$CONFIG_FILE")
-        local bot_token=$(jq -r '.notifications.telegram.bot_token // ""' "$CONFIG_FILE")
+        local status_notifications_enabled
+        status_notifications_enabled=$(jq -r '.notifications.telegram.status_notifications.enabled // false' "$CONFIG_FILE")
+        local bot_token
+        bot_token=$(jq -r '.notifications.telegram.bot_token // ""' "$CONFIG_FILE")
 
         local config_status="[未配置]"
         if [ -n "$bot_token" ] && [ "$bot_token" != "" ] && [ "$bot_token" != "null" ]; then
@@ -122,7 +128,8 @@ telegram_configure() {
             enable_status="[开启]"
         fi
 
-        local status_interval=$(jq -r '.notifications.telegram.status_notifications.interval' "$CONFIG_FILE")
+        local status_interval
+        status_interval=$(jq -r '.notifications.telegram.status_notifications.interval' "$CONFIG_FILE")
 
         echo -e "${BLUE}=== Telegram通知配置 ===${NC}"
         local interval_display="未设置"
@@ -137,7 +144,7 @@ telegram_configure() {
         echo "4. 查看通知日志"
         echo "0. 返回上级菜单"
         echo
-        read -p "请选择操作 [0-4]: " choice
+        read -r -p "请选择操作 [0-4]: " choice
 
         case $choice in
             1) telegram_configure_bot ;;
@@ -162,10 +169,14 @@ telegram_configure_bot() {
     echo
 
     local bot_token chat_id api_host server_name
-    local current_token=$(jq -r '.notifications.telegram.bot_token' "$CONFIG_FILE")
-    local current_chat_id=$(jq -r '.notifications.telegram.chat_id' "$CONFIG_FILE")
-    local current_server_name=$(jq -r '.notifications.telegram.server_name' "$CONFIG_FILE")
-    local current_api_host=$(jq -r '.notifications.telegram.api_host // "https://api.telegram.org"' "$CONFIG_FILE")
+    local current_token
+    current_token=$(jq -r '.notifications.telegram.bot_token' "$CONFIG_FILE")
+    local current_chat_id
+    current_chat_id=$(jq -r '.notifications.telegram.chat_id' "$CONFIG_FILE")
+    local current_server_name
+    current_server_name=$(jq -r '.notifications.telegram.server_name' "$CONFIG_FILE")
+    local current_api_host
+    current_api_host=$(jq -r '.notifications.telegram.api_host // "https://api.telegram.org"' "$CONFIG_FILE")
 
     if [ "$current_token" != "" ] && [ "$current_token" != "null" ]; then
         # 安全显示：隐藏Token中间部分防止泄露
@@ -198,7 +209,7 @@ telegram_configure_bot() {
         return
     fi
 
-    read -p "请输入Chat ID: " chat_id
+    read -r -p "请输入Chat ID: " chat_id
     if [ -z "$chat_id" ]; then
         echo -e "${RED}Chat ID不能为空${NC}"
         sleep 2
@@ -213,14 +224,15 @@ telegram_configure_bot() {
         return
     fi
 
-    local default_server_name=$(hostname)
+    local default_server_name
+    default_server_name=$(hostname)
     read -r -p "请输入服务器名称 (回车默认: $default_server_name): " server_name
     if [ -z "$server_name" ]; then
         server_name="$default_server_name"
     fi
 
     # API Host：直连官方就回车跳过；中转机连不上 api.telegram.org 时填反代/镜像地址
-    read -p "请输入Telegram API Host (回车默认: https://api.telegram.org): " api_host
+    read -r -p "请输入Telegram API Host (回车默认: https://api.telegram.org): " api_host
     if [ -z "$api_host" ]; then
         api_host="https://api.telegram.org"
     fi
@@ -281,7 +293,7 @@ telegram_manage_settings() {
         echo "2. 开启/关闭切换"
         echo "0. 返回上级菜单"
         echo
-        read -p "请选择操作 [0-2]: " choice
+        read -r -p "请选择操作 [0-2]: " choice
 
         case $choice in
             1) telegram_configure_interval ;;
@@ -293,7 +305,8 @@ telegram_manage_settings() {
 }
 
 telegram_configure_interval() {
-    local current_interval=$(jq -r '.notifications.telegram.status_notifications.interval' "$CONFIG_FILE")
+    local current_interval
+    current_interval=$(jq -r '.notifications.telegram.status_notifications.interval' "$CONFIG_FILE")
 
     echo -e "${BLUE}=== 状态通知间隔设置 ===${NC}"
     local interval_display="未设置"
@@ -302,9 +315,10 @@ telegram_configure_interval() {
     fi
     echo -e "当前间隔: $interval_display"
     echo
-    local interval=$(select_notification_interval)
+    local interval
+    interval=$(select_notification_interval)
 
-    update_config ".notifications.telegram.status_notifications.interval = \"$interval\""
+    update_config --arg interval "$interval" '.notifications.telegram.status_notifications.interval = $interval'
     echo -e "${GREEN}状态通知间隔已设置为: $interval${NC}"
 
     setup_telegram_notification_cron
@@ -313,7 +327,8 @@ telegram_configure_interval() {
 }
 
 telegram_toggle_status_notifications() {
-    local current_status=$(jq -r '.notifications.telegram.status_notifications.enabled // false' "$CONFIG_FILE")
+    local current_status
+    current_status=$(jq -r '.notifications.telegram.status_notifications.enabled // false' "$CONFIG_FILE")
 
     if [ "$current_status" = "true" ]; then
         update_config ".notifications.telegram.status_notifications.enabled = false"
@@ -343,5 +358,5 @@ telegram_view_logs() {
     tail -n 20 "$log_file"
     echo "────────────────────────────────────────────────────────"
     echo
-    read -p "按回车键返回..."
+    read -r -p "按回车键返回..."
 }

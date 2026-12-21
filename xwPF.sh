@@ -8,9 +8,6 @@ INSTALL_DIR="/usr/local/bin"
 LIB_DIR="$INSTALL_DIR/lib"
 SHORTCUT_PATH="/usr/local/bin/pf"
 
-# 仓库地址
-REPO_RAW_URL="https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main"
-
 # 模块列表（加载顺序）
 LIB_FILES=("core.sh" "rules.sh" "server.sh" "realm.sh" "ui.sh")
 
@@ -21,60 +18,39 @@ _YELLOW='\033[1;33m'
 _BLUE='\033[0;34m'
 _NC='\033[0m'
 
-# 下载函数
-_download() {
-    local url="$1" target="$2"
-    curl -fsSL --connect-timeout 10 --max-time 60 "$url" -o "$target" 2>/dev/null ||
-    wget -qO "$target" "$url" 2>/dev/null
-}
-
-# 安装/更新脚本文件到系统（幂等）
+# Never mix a running release with scripts fetched from a branch.
 _bootstrap() {
-    echo -e "${_YELLOW}正在安装/更新脚本文件...${_NC}"
-
-    mkdir -p "$LIB_DIR"
-
-    # 下载入口脚本
-    if _download "$REPO_RAW_URL/xwPF.sh" "$INSTALL_DIR/xwPF.sh"; then
-        chmod +x "$INSTALL_DIR/xwPF.sh"
-        echo -e "  ${_GREEN}✓${_NC} xwPF.sh"
-    else
-        echo -e "  ${_RED}✗${_NC} xwPF.sh 下载失败"
-        return 1
-    fi
-
-    # 下载所有模块
-    local failed=0
-    for f in "${LIB_FILES[@]}"; do
-        if _download "$REPO_RAW_URL/lib/$f" "$LIB_DIR/$f"; then
-            echo -e "  ${_GREEN}✓${_NC} lib/$f"
-        else
-            echo -e "  ${_RED}✗${_NC} lib/$f 下载失败"
-            failed=1
-        fi
+    local src f
+    src=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || return 1
+    for f in xwPF.sh lib/{core,rules,server,realm,ui}.sh lib/safe_config.py xwFailover.sh xw_realm_OCR.sh speedtest.sh; do
+        [[ -s $src/$f && ! -L $src/$f ]] || { echo "缺少发布文件 $f"; return 1; }
+        if [[ $f == *.sh ]]; then bash -n "$src/$f" || return 1; fi
     done
-
-    [ "$failed" -eq 1 ] && return 1
-
-    # 创建快捷命令
-    ln -sf "$INSTALL_DIR/xwPF.sh" "$SHORTCUT_PATH"
-    echo -e "${_GREEN}✓ 快捷命令已创建: pf${_NC}"
-
-    echo -e "${_GREEN}=== 脚本安装完成${_NC}"
-    echo ""
+    [[ ! -L $LIB_DIR && ! -L /etc/realm ]] || return 1
+    mkdir -p "$LIB_DIR" /etc/realm || return 1
+    for f in xwPF.sh lib/{core,rules,server,realm,ui}.sh lib/safe_config.py; do
+        install -m 755 "$src/$f" "$INSTALL_DIR/$f" || return 1
+    done
+    for f in xwFailover.sh xw_realm_OCR.sh speedtest.sh; do
+        install -m 700 "$src/$f" "/etc/realm/$f" || return 1
+    done
+    ln -sf "$INSTALL_DIR/xwPF.sh" "$SHORTCUT_PATH" || return 1
+    if [[ -e /etc/realm/health/health_check.sh ]]; then
+        bash /etc/realm/xwFailover.sh refresh || return 1
+    fi
 }
 
 # 加载模块
 _load_libs() {
     if [ ! -d "$LIB_DIR" ] || [ ! -f "$LIB_DIR/core.sh" ]; then
         echo -e "${_RED}错误: 未找到模块目录，请先安装${_NC}"
-        echo -e "${_BLUE}wget -qO- ${REPO_RAW_URL}/xwPF.sh | sudo bash -s install${_NC}"
         return 1
     fi
 
     for f in "${LIB_FILES[@]}"; do
         if [ -f "$LIB_DIR/$f" ]; then
-            source "$LIB_DIR/$f"
+            # shellcheck disable=SC1090 # Fixed LIB_FILES list above.
+            source "$LIB_DIR/$f" || return 1
         else
             echo -e "${_RED}错误: 缺少模块 $f${_NC}"
             return 1
@@ -88,7 +64,7 @@ case "${1:-}" in
         [ "$(id -u)" -ne 0 ] && { echo -e "${_RED}错误: 需要 root 权限${_NC}"; exit 1; }
         _bootstrap || exit 1
         _load_libs || exit 1
-        _SKIP_SCRIPT_UPDATE=1 smart_install
+        smart_install || exit 1
         ;;
     *)
         _load_libs || exit 1

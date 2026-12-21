@@ -1,6 +1,10 @@
 """Local-only admission, HTTPS transport and bounded agent tests."""
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import io
+import tarfile
+import hashlib
+from unittest.mock import patch
 import os
 from pathlib import Path
 import ssl
@@ -121,6 +125,8 @@ class Security(unittest.TestCase):
 
             for bad in (host.replace('https:', 'http:'), host+'?bad', host+'\n', 'https://bad@localhost'):
                 self.assertNotEqual(call(bad).returncode, 0)
+            self.assertNotEqual(call(host).returncode, 0)
+            (Path(folder)/'.allow-private-proxy').mkdir()
             self.assertNotEqual(call(host, False).returncode, 0)
             self.assertFalse(received)
             self.assertTrue(json.loads(call(host).stdout)['ok'])
@@ -134,6 +140,189 @@ class Security(unittest.TestCase):
             (Path(folder)/'.remote-locked').mkdir()
             self.assertNotEqual(call(host).returncode, 0)
             self.assertEqual(len(received), 2)
+
+
+class Hardening(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.marker = self.base / 'executed'
+        self.config = dict(nftables=dict(family='inet', table_name='port_traffic_monitor'),
+                           ports={'80,443-444': dict(enabled=True, counter_key='g11', rule_id=11)})
+        self.rule = device.realm.create_rule('1', '8443', 'example.org', '443', 'tcp')
+        self.metadata = b'EXPORT_TIME=2026-12-20 19:00:00\nSCRIPT_VERSION=v2.3.4\nRULES_COUNT=1\n'
+
+    def shell(self, script, *args, ok=True):
+        result = subprocess.run(['bash', '-c', script, str(ROOT/'port-traffic-dog.sh'), *args],
+                                env=dict(os.environ, CONFIG_DIR=str(self.base), TEST_MARKER=str(self.marker)), cwd=ROOT,
+                                capture_output=True, text=True, timeout=12)
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        self.assertFalse(self.marker.exists())
+        return result.stdout
+
+    def test_rule_and_metadata(self):
+        rule = self.base/'rule-1.conf'
+        meta = self.base/'metadata.txt'
+        rule.write_bytes(self.rule)
+        meta.write_bytes(self.metadata)
+        self.shell('source lib/core.sh; read_rule_file "$1" && parse_kv_file "$2" metadata && '
+                   '[[ $REMOTE_PORT == 443 && $RULES_COUNT == 1 ]]', rule, meta)
+        for bad in (f'$(touch {self.marker})', 'bad"quote', 'bad\\escape', 'bad\nENABLED="true"', chr(96)):
+            rule.write_bytes(self.rule.replace(b'RULE_NOTE=""', f'RULE_NOTE="{bad}"'.encode()))
+            self.shell('source lib/core.sh; read_rule_file "$1"', rule, ok=False)
+            meta.write_bytes(self.metadata + f'EXPORT_HOST="{bad}"\n'.encode())
+            self.shell('source lib/core.sh; parse_kv_file "$1" metadata', meta, ok=False)
+        rule.write_bytes(self.rule)
+        self.shell('source lib/core.sh; edit_rule "$1" RULE_NOTE "$2"', rule, 'bad"quote', ok=False)
+        self.assertEqual(rule.read_bytes(), self.rule)
+        rule.unlink()
+        rule.symlink_to(meta)
+        self.shell('source lib/core.sh; read_rule_file "$1"', rule, ok=False)
+
+    def test_ocr_input(self):
+        f = self.base/'config.json'
+        for value in ('ws;path=/ws', f'ws;host=$(touch {self.marker})', 'ws;path=/a"b', 'tls;sni=x\n'):
+            f.write_text(json.dumps({'endpoints': [dict(listen='[::]:8443', remote='example.org:443',
+                                                         remote_transport=value)]}))
+            self.shell('python3 -I -B lib/safe_config.py ocr "$1"', f, ok=value == 'ws;path=/ws')
+
+    def test_render_and_connectivity(self):
+        (self.base/'rule-1.conf').write_bytes(self.rule)
+        raw = self.shell('source lib/core.sh; source lib/rules.sh; source lib/realm.sh; '
+                         'RULES_DIR=$1; generate_endpoints_from_rules', self.base)
+        self.assertEqual(json.loads('['+raw+']')[0]['remote'], 'example.org:443')
+        self.shell('source lib/core.sh; timeout(){ touch "$TEST_MARKER"; }; '
+                   'check_connectivity "$1" 443', 'invalid host', ok=False)
+
+    def archive(self, files, kind='dog', ok=True):
+        filename = self.base/'test.tar.gz'
+        with tarfile.open(filename, 'w:gz') as tar:
+            for name, data in files:
+                info = tarfile.TarInfo(name)
+                info.mode = 0o777
+                if isinstance(data, bytes) and len(data) == 1:
+                    info.type = data
+                    info.linkname = str(self.marker)
+                    tar.addfile(info)
+                else:
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+        with tempfile.TemporaryDirectory(dir=self.base) as dest:
+            self.shell('python3 -I -B lib/safe_config.py extract "$1" "$2" "$3"', filename, dest, kind, ok=ok)
+            if ok:
+                self.assertEqual((Path(dest)/files[0][0]).stat().st_mode & 0o777, 0o600)
+
+    def test_archive(self):
+        prefix = 'port-traffic-dog-config/'
+        good = (prefix+'config.json', json.dumps(self.config).encode())
+        self.archive([good])
+        self.archive([(good[0], b'{"ports":{},' + good[1][1:])], ok=False)
+        for path, data in [('../executed', b'bad'), (str(self.marker), b'bad'),
+                           (prefix+'../executed', b'bad'), good,
+                           *((prefix+'file', kind) for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE,
+                                                              tarfile.FIFOTYPE, tarfile.CHRTYPE))]:
+            self.archive([good, (path, data)], ok=False)
+        self.archive([('xwPF_config/metadata.txt', self.metadata),
+                      ('xwPF_config/rules/rule-1.conf', self.rule)], 'realm')
+        self.archive([('xwPF_config/metadata.txt', self.metadata),
+                      ('xwPF_config/rules/rule-1.conf', self.rule+b'PATH="/bin"\n')], 'realm', False)
+
+    def test_schema_and_redaction(self):
+        name = 'port-traffic-dog-config/config.json'
+        for key in ('0', '65536', '443-80', '80;drop', '80,80', '80-', '80\n'):
+            data = dict(self.config, ports={key: dict(enabled=True)})
+            self.archive([(name, json.dumps(data).encode())], ok=False)
+        data = dict(self.config, nftables=dict(family='ip', table_name='bad'))
+        self.archive([(name, json.dumps(data).encode())], ok=False)
+        path = self.base/'config.json'
+        data = dict(self.config, notifications=dict(telegram=dict(bot_token='secret', control=dict(admin_id='secret')),
+                    webhook=dict(webhook_url='secret'), email=dict(resend_api_key='secret')))
+        path.write_text(json.dumps(data))
+        result = self.shell('source <(sed \'/^main "\\$@"/,$d\' port-traffic-dog.sh); '
+                            'validate_import_config "$1" && redact_config "$1"', path)
+        self.assertNotIn('secret', result)
+        self.assertNotIn('control', json.loads(result)['notifications']['telegram'])
+
+    def test_webhook(self):
+        config = self.base / 'config.json'
+        config.write_text(json.dumps(dict(notifications=dict(webhook=dict(
+            webhook_url='https://8.8.8.8/hook?key=private-key')))))
+        script = r"""
+source notifications/webhook.sh
+CONFIG_FILE="$CONFIG_DIR/config.json"
+log_notification() { :; }
+curl() {
+    printf '%s\n' "$@" > "$CONFIG_DIR/argv"
+    while (( $# )); do
+        if [[ $1 == --config ]]; then cat "$2" > "$CONFIG_DIR/curl"; break; fi
+        shift
+    done
+    cat > "$CONFIG_DIR/payload"
+    echo '{"errcode":0}'
+}
+send_webhook_message 'confidential'
+"""
+        marker = self.base/'.remote-locked'
+        marker.mkdir()
+        self.shell(script, ok=False)
+        self.assertFalse((self.base/'argv').exists())
+        marker.rmdir()
+        self.shell(script)
+        argv = (self.base/'argv').read_text()
+        self.assertNotIn('private-key', argv)
+        self.assertNotIn('confidential', argv)
+        self.assertIn('private-key', (self.base/'curl').read_text())
+        self.assertIn('confidential', (self.base/'payload').read_text())
+        self.assertIn('--connect-to', argv)
+
+    def test_outbound_policy(self):
+        import outbound
+        for host in ('127.0.0.1', '[::1]', '10.0.0.1', '169.254.169.254', 'user@8.8.8.8', '8.8.8.8"'):
+            with self.assertRaises((ValueError, OSError)):
+                outbound.destination('https://' + host, 'webhook')
+        answers = [(None, None, None, None, (ip, 443)) for ip in ('8.8.8.8', '127.0.0.1')]
+        with patch.object(outbound.socket, 'getaddrinfo', return_value=answers):
+            with self.assertRaises(ValueError):
+                outbound.destination('https://example.org', 'telegram')
+
+    def test_release_hash(self):
+        archive = self.base/'asset'
+        archive.write_bytes(b'not verified')
+        self.shell('source lib/core.sh; source lib/realm.sh; uname(){ echo x86_64; }; '
+                   'tar(){ touch "$TEST_MARKER"; }; stage_realm "$1" "$2"', archive, self.marker, ok=False)
+        self.shell('source <(sed \'/^main "\\$@"/,$d\' install.sh); trap cleanup EXIT; '
+                   'tag=v1.9.1; digest=$1; curl(){ echo changed > "$work/dog.tgz"; }; '
+                   'tar(){ touch "$TEST_MARKER"; }; download', hashlib.sha256(b'original').hexdigest(), ok=False)
+
+    def test_realm_unit_ownership(self):
+        script = r"""
+source lib/core.sh
+source lib/realm.sh
+INIT_SYSTEM=systemd
+SYSTEMD_PATH=$1
+systemctl() {
+    printf 'LoadState=%s\nFragmentPath=%s\nDropInPaths=%s\n' "$state" "$fragment" "$overrides"
+}
+state=not-found fragment='' overrides=''
+realm_unit_compatible || exit 1
+state=loaded fragment=$1
+render_realm_unit > "$1"
+realm_unit_compatible || exit 1
+overrides=/etc/custom
+if realm_unit_compatible; then exit 1; fi
+overrides=''
+echo 'Environment=custom' >> "$1"
+! realm_unit_compatible
+"""
+        self.shell(script, self.base/'realm.service')
+
+    def test_generated_services(self):
+        for filename, user in [('lib/realm.sh', 'realm'), ('notifications/install-singbox.sh', 'sing-box')]:
+            unit = (ROOT/filename).read_text().split('[Service]')[1].split('[Install]')[0].splitlines()
+            for item in ('User='+user, 'Group='+user, 'NoNewPrivileges=true', 'ProtectSystem=strict',
+                         'CapabilityBoundingSet=CAP_NET_BIND_SERVICE', 'ProtectHome=true'):
+                self.assertIn(item, unit)
 
 
 if __name__ == '__main__':

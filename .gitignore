@@ -1,2 +1,5 @@
 test/
 .codegraph/
+dist/
+/port-traffic-dog-tg.tar.gz
+__pycache__/

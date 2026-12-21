@@ -14,8 +14,23 @@ if [[ $OSTYPE == darwin* ]]; then
     mv() { if [[ $1 == -fT ]]; then shift; fi; command mv "$@"; }
     get_beijing_time() { if [[ $1 == -Iseconds ]]; then echo 2026-01-01; else date "$@"; fi; }
 fi
-crontab() {
-    if [[ $1 == -l ]]; then command awk '1' "$sandbox/cron"; else cp "$1" "$sandbox/cron"; fi
+dog_destination() { echo '::192.0.2.1:443'; }
+sync_dog_cron() {
+    [[ ${defer_cron:-0} != 1 ]] || return 0
+    python3 -B - "$sandbox" <<'PY'
+from pathlib import Path
+import sys, subprocess
+from notifications import maintenance as m
+m.D = Path(sys.argv[1])
+def fake(args, **kw):
+    if tuple(args) == ('crontab', '-'):
+        (m.D/'cron').write_bytes(kw['input'])
+    else:
+        assert list(args) == ['crontab', '-l']
+    return subprocess.CompletedProcess(args, 0, (m.D/'cron').read_bytes(), b'')
+m.subprocess.run = fake
+m.main('install-cron')
+PY
 }
 nft() {
     case $1 in
@@ -61,7 +76,7 @@ expect() {
     actual=$(tg_command "$1" "${3:-}") || { echo "命令执行错误：$1"; exit 1; }
     [[ $actual == *"$2"* ]] || { echo "命令 $1 应包含 $2，实际：$actual"; exit 1; }
 }
-printf '%s\n' '5 0 1 * * port-traffic-dog.sh --reset-port 8080' > "$sandbox/cron"
+printf '%s\n' '5 0 1 * * /custom/other.sh --reset-port 8080' > "$sandbox/cron"
 printf '%s\n' 'table inet monitor {' > "$sandbox/nft"
 printf '%s\n' '{"ports":{"00":{"name":"整机"}},"nftables":{"table_name":"monitor","family":"inet"},"notifications":{"telegram":{"bot_token":"123:abc","chat_id":"-10","status_notifications":{"enabled":true}}}}' > "$CONFIG_FILE"
 expect '/add 0' '端口无效'
@@ -329,7 +344,7 @@ message '/devices'
 click 添加设备
 message 'sg peer.example.org 2222'
 script=$(jq -er '.inline_keyboard[0][0].copy_text.text' "$sandbox/keyboard")
-[[ ${#script} -le 256 && $script == *"install.sh | bash -s -- --join "* ]]
+[[ ${#script} -le 256 && $script == "/usr/local/bin/dog device join "* ]]
 token=$(jq -er '.notifications.telegram.control.panel.target' "$CONFIG_FILE")
 [[ -f $sandbox/devices.d/$token/identity ]]
 ! grep -q 'PRIVATE KEY' "$sandbox/replies"
@@ -464,6 +479,7 @@ disable_telegram_control
 assert_config '.notifications.telegram.control == null and .notifications.telegram.status_notifications.enabled'
 if grep -q -- '--telegram-poll' "$sandbox/cron"; then exit 1; fi
 source notifications/telegram.sh
+dog_destination() { echo '::192.0.2.1:443'; }
 (
     sleep() { :; }
     curl() {

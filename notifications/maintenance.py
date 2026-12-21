@@ -68,7 +68,8 @@ def install_cron(c):
     """仅替换流量狗管理的行。保留其他任务、环境变量和既有邮件推送时间。"""
     result = subprocess.run(['crontab', '-l'], env={**os.environ, 'LC_ALL': 'C'},
                             capture_output=True, timeout=15)
-    if result.returncode and not result.stderr.startswith(b'no crontab for '):
+    if (result.returncode or result.stderr) and not (
+            result.returncode == 1 and not result.stdout and result.stderr.strip() == b'no crontab for root'):
         raise RuntimeError('crontab')
     previous = result.stdout.decode()
     lines = []
@@ -79,7 +80,7 @@ def install_cron(c):
     mail_task = re.compile('(' + schedule + ')' + script + r'(?=\s+--(?:mail-warning|send-email-status|send-status)\b)')
     for line in previous.splitlines():
         if not line.lstrip().startswith('#'):
-            if managed.match(line) or '# 端口流量狗企业wx 通知' in line:
+            if managed.match(line):
                 continue
             line = mail_task.sub(r'\1/usr/local/bin/dog', line)
         lines.append(line)

@@ -96,34 +96,41 @@ reorder_rule_ids() {
         return 0
     fi
 
-    local rule_count=$(ls -1 "${RULES_DIR}"/rule-*.conf 2>/dev/null | wc -l)
+    local rule_count
+    rule_count=$(ls -1 "${RULES_DIR}"/rule-*.conf 2>/dev/null | wc -l)
     if [ "$rule_count" -eq 0 ]; then
         return 0
     fi
 
-    local temp_file=$(mktemp)
+    local temp_file
+    temp_file=$(mktemp) || return 1
 
     for rule_file in "${RULES_DIR}"/rule-*.conf; do
         if [ -f "$rule_file" ]; then
             if read_rule_file "$rule_file"; then
-                echo "${LISTEN_PORT}|${RULE_ROLE}|${RULE_ID}|${rule_file}" >> "$temp_file"
+                echo "${LISTEN_PORT}|${RULE_ROLE}|${RULE_ID}|${rule_file}" >> "$temp_file" || return 1
+            else
+                rm -f "$temp_file"
+                return 1
             fi
         fi
     done
 
-    local sorted_rules=($(sort -t'|' -k1,1n -k2,2n -k3,3n "$temp_file"))
+    local -a sorted_rules
+    mapfile -t sorted_rules < <(sort -t'|' -k1,1n -k2,2n -k3,3n "$temp_file")
     rm -f "$temp_file"
 
     if [ ${#sorted_rules[@]} -eq 0 ]; then
         return 0
     fi
 
-    local temp_dir=$(mktemp -d)
+    local temp_dir
+    temp_dir=$(mktemp -d) || return 1
     local new_id=1
     local reorder_needed=false
 
     for rule_data in "${sorted_rules[@]}"; do
-        IFS='|' read -r port role old_id old_file <<< "$rule_data"
+        IFS='|' read -r _ _ old_id old_file <<< "$rule_data"
         if [ "$old_id" -ne "$new_id" ]; then
             reorder_needed=true
             break
@@ -138,12 +145,12 @@ reorder_rule_ids() {
 
     new_id=1
     for rule_data in "${sorted_rules[@]}"; do
-        IFS='|' read -r port role old_id old_file <<< "$rule_data"
+        IFS='|' read -r _ _ old_id old_file <<< "$rule_data"
 
         local temp_new_file="${temp_dir}/rule-${new_id}.conf"
 
         if cp "$old_file" "$temp_new_file"; then
-            sed -i "s/^RULE_ID=.*/RULE_ID=$new_id/" "$temp_new_file"
+            edit_rule "$temp_new_file" RULE_ID "$new_id" || { rm -rf "$temp_dir"; return 1; }
         else
             echo -e "${RED}错误: 无法复制规则文件${NC}" >&2
             rm -rf "$temp_dir"
@@ -170,7 +177,8 @@ generate_rule_id() {
     if [ -d "$RULES_DIR" ]; then
         for rule_file in "${RULES_DIR}"/rule-*.conf; do
             if [ -f "$rule_file" ]; then
-                local id=$(basename "$rule_file" | sed 's/rule-\([0-9]*\)\.conf/\1/')
+                local id
+                id=$(basename "$rule_file" | sed 's/rule-\([0-9]*\)\.conf/\1/')
                 if [ "$id" -gt "$max_id" ]; then
                     max_id=$id
                 fi
@@ -185,22 +193,7 @@ get_sorted_rule_files() {
     ls "${RULES_DIR}"/rule-*.conf 2>/dev/null | sort -t- -k2 -n
 }
 
-read_rule_file() {
-    local rule_file="$1"
-    if [ -f "$rule_file" ]; then
-        source "$rule_file"
-        RULE_NOTE="${RULE_NOTE:-}"
-        MPTCP_MODE="${MPTCP_MODE:-off}"
-        PROXY_MODE="${PROXY_MODE:-off}"
-        PROTOCOL="${PROTOCOL:-both}"
-        return 0
-    else
-        return 1
-    fi
-}
-
 get_balance_info_display() {
-    local remote_host="$1"
     local balance_mode="$2"
 
     local balance_info=""
@@ -322,16 +315,20 @@ get_rule_status_display() {
     local mptcp_mode="${MPTCP_MODE:-off}"
     local mptcp_display=""
     if [ "$mptcp_mode" != "off" ]; then
-        local mptcp_text=$(get_mptcp_mode_display "$mptcp_mode")
-        local mptcp_color=$(get_mptcp_mode_color "$mptcp_mode")
+        local mptcp_text
+        mptcp_text=$(get_mptcp_mode_display "$mptcp_mode")
+        local mptcp_color
+        mptcp_color=$(get_mptcp_mode_color "$mptcp_mode")
         mptcp_display=" | MPTCP: ${mptcp_color}$mptcp_text${NC}"
     fi
 
     local proxy_mode="${PROXY_MODE:-off}"
     local proxy_display=""
     if [ "$proxy_mode" != "off" ]; then
-        local proxy_text=$(get_proxy_mode_display "$proxy_mode")
-        local proxy_color=$(get_proxy_mode_color "$proxy_mode")
+        local proxy_text
+        proxy_text=$(get_proxy_mode_display "$proxy_mode")
+        local proxy_color
+        proxy_color=$(get_proxy_mode_color "$proxy_mode")
         proxy_display=" | Proxy: ${proxy_color}$proxy_text${NC}"
     fi
 
@@ -366,25 +363,31 @@ display_single_rule_info() {
     case "$display_mode" in
         "mptcp")
             local mptcp_mode="${MPTCP_MODE:-off}"
-            local mptcp_display=$(get_mptcp_mode_display "$mptcp_mode")
-            local mptcp_color=$(get_mptcp_mode_color "$mptcp_mode")
+            local mptcp_display
+            mptcp_display=$(get_mptcp_mode_display "$mptcp_mode")
+            local mptcp_color
+            mptcp_color=$(get_mptcp_mode_color "$mptcp_mode")
             echo -e "ID ${BLUE}$RULE_ID${NC}: $RULE_NAME | 状态: ${status_color}$status_text${NC} | MPTCP: ${mptcp_color}$mptcp_display${NC}"
             ;;
         "proxy")
             local proxy_mode="${PROXY_MODE:-off}"
-            local proxy_display=$(get_proxy_mode_display "$proxy_mode")
-            local proxy_color=$(get_proxy_mode_color "$proxy_mode")
+            local proxy_display
+            proxy_display=$(get_proxy_mode_display "$proxy_mode")
+            local proxy_color
+            proxy_color=$(get_proxy_mode_color "$proxy_mode")
             echo -e "ID ${BLUE}$RULE_ID${NC}: $RULE_NAME | 状态: ${status_color}$status_text${NC} | Proxy: ${proxy_color}$proxy_display${NC}"
             ;;
         "management"|*)
             if [ "$RULE_ROLE" = "2" ]; then
                 local target_host="${FORWARD_TARGET%:*}"
                 local target_port="${FORWARD_TARGET##*:}"
-                local display_target=$(smart_display_target "$target_host")
+                local display_target
+                display_target=$(smart_display_target "$target_host")
                 local rule_display_name="$RULE_NAME"
                 echo -e "  ID ${BLUE}$RULE_ID${NC}: ${GREEN}$rule_display_name${NC} ($LISTEN_PORT → $display_target:$target_port) [${status_color}$status_text${NC}]"
             else
-                local display_target=$(smart_display_target "$REMOTE_HOST")
+                local display_target
+                display_target=$(smart_display_target "$REMOTE_HOST")
                 local rule_display_name="$RULE_NAME"
                 local through_display="${THROUGH_IP:-::}"
                 echo -e "  ID ${BLUE}$RULE_ID${NC}: ${GREEN}$rule_display_name${NC} ($LISTEN_PORT → $through_display → $display_target:$REMOTE_PORT) [${status_color}$status_text${NC}]"
@@ -396,11 +399,13 @@ display_single_rule_info() {
     if [ "$RULE_ROLE" = "2" ]; then
         local target_host="${FORWARD_TARGET%:*}"
         local target_port="${FORWARD_TARGET##*:}"
-        local display_target=$(smart_display_target "$target_host")
+        local display_target
+        display_target=$(smart_display_target "$target_host")
         local display_ip="::"
         echo -e "  监听: ${LISTEN_IP:-$display_ip}:$LISTEN_PORT → $display_target:$target_port"
     else
-        local display_target=$(smart_display_target "$REMOTE_HOST")
+        local display_target
+        display_target=$(smart_display_target "$REMOTE_HOST")
         local display_ip="${NAT_LISTEN_IP:-::}"
         local through_display="${THROUGH_IP:-::}"
         echo -e "  监听: ${LISTEN_IP:-$display_ip}:$LISTEN_PORT → $through_display → $display_target:$REMOTE_PORT"
@@ -430,7 +435,8 @@ list_all_rules() {
                 fi
 
                 echo -e "ID ${BLUE}$RULE_ID${NC}: $RULE_NAME"
-                local security_display=$(get_security_display "$SECURITY_LEVEL" "$WS_PATH" "$WS_HOST")
+                local security_display
+                security_display=$(get_security_display "$SECURITY_LEVEL" "$WS_PATH" "$WS_HOST")
                 local note_display=""
                 if [ -n "$RULE_NOTE" ]; then
                     note_display=" | 备注: ${GREEN}$RULE_NOTE${NC}"
@@ -460,35 +466,35 @@ edit_rule_interactive() {
     echo ""
     
     if ! list_rules_with_info "management"; then
-        read -p "按回车键返回..."
+        read -r -p "按回车键返回..."
         return 1
     fi
     
     echo ""
-    read -p "请输入要编辑的规则ID: " rule_id
+    read -r -p "请输入要编辑的规则ID: " rule_id
     
     if [ -z "$rule_id" ]; then
         echo -e "${RED}未输入规则ID${NC}"
-        read -p "按回车键返回..."
+        read -r -p "按回车键返回..."
         return 1
     fi
     
     if ! [[ "$rule_id" =~ ^[0-9]+$ ]]; then
         echo -e "${RED}无效的规则ID${NC}"
-        read -p "按回车键返回..."
+        read -r -p "按回车键返回..."
         return 1
     fi
     
     local rule_file="${RULES_DIR}/rule-${rule_id}.conf"
     if [ ! -f "$rule_file" ]; then
         echo -e "${RED}规则 $rule_id 不存在${NC}"
-        read -p "按回车键返回..."
+        read -r -p "按回车键返回..."
         return 1
     fi
     
     if ! read_rule_file "$rule_file"; then
         echo -e "${RED}无法读取规则文件${NC}"
-        read -p "按回车键返回..."
+        read -r -p "按回车键返回..."
         return 1
     fi
     
@@ -507,7 +513,7 @@ edit_rule_interactive() {
         service_restart
     fi
     
-    read -p "按回车键返回..."
+    read -r -p "按回车键返回..."
 }
 
 # 从TARGET_STATES移除指定目标，保持目标与权重的索引对应关系
@@ -552,8 +558,7 @@ sync_target_states_for_port() {
     for rf in "${RULES_DIR}"/rule-*.conf; do
         if [ -f "$rf" ]; then
             if read_rule_file "$rf" && [ "$LISTEN_PORT" = "$port" ] && [ "$BALANCE_MODE" != "off" ]; then
-                sed -i "s|^TARGET_STATES=.*|TARGET_STATES=\"$new_target_states\"|" "$rf"
-                sed -i "s|^WEIGHTS=.*|WEIGHTS=\"$new_weights\"|" "$rf"
+                edit_rule "$rf" TARGET_STATES "$new_target_states" WEIGHTS "$new_weights" || return 1
                 updated_count=$((updated_count + 1))
             fi
         fi
@@ -570,9 +575,7 @@ disable_balance_for_port() {
     for rf in "${RULES_DIR}"/rule-*.conf; do
         if [ -f "$rf" ]; then
             if read_rule_file "$rf" && [ "$LISTEN_PORT" = "$port" ]; then
-                sed -i "s/^BALANCE_MODE=.*/BALANCE_MODE=\"off\"/" "$rf"
-                sed -i "s|^TARGET_STATES=.*|TARGET_STATES=\"\"|" "$rf"
-                sed -i "s|^WEIGHTS=.*|WEIGHTS=\"\"|" "$rf"
+                edit_rule "$rf" BALANCE_MODE "off" TARGET_STATES "" WEIGHTS "" || return 1
             fi
         fi
     done
@@ -581,7 +584,7 @@ disable_balance_for_port() {
 # 编辑中转服务器配置
 edit_nat_server_config() {
     local rule_file="$1"
-    read_rule_file "$rule_file"
+    read_rule_file "$rule_file" || return 1
     
     echo -e "${YELLOW}=== 编辑中转服务器配置 ===${NC}"
     echo ""
@@ -589,7 +592,7 @@ edit_nat_server_config() {
     local new_listen_port
     while true; do
         echo -ne "请输入本地监听端口 (客户端连接的端口，回车默认${GREEN}${LISTEN_PORT}${NC}): "
-        read new_listen_port
+        read -r new_listen_port
         if [ -z "$new_listen_port" ]; then
             new_listen_port="$LISTEN_PORT"
             break
@@ -603,7 +606,7 @@ edit_nat_server_config() {
     
     local new_listen_ip
     echo -ne "自定义(指定)入口监听IP/网卡接口(客户端连接IP/网卡,回车默认${GREEN}${LISTEN_IP:-::}${NC}): "
-    read new_listen_ip
+    read -r new_listen_ip
     if [ -z "$new_listen_ip" ]; then
         new_listen_ip="${LISTEN_IP:-::}"
     elif ! validate_ip "$new_listen_ip" && ! [[ "$new_listen_ip" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
@@ -613,7 +616,7 @@ edit_nat_server_config() {
     
     local new_through_ip
     echo -ne "自定义(指定)出口IP/网卡接口(适用于多IP/网卡出口情况,回车默认${GREEN}${THROUGH_IP:-::}${NC}): "
-    read new_through_ip
+    read -r new_through_ip
     if [ -z "$new_through_ip" ]; then
         new_through_ip="${THROUGH_IP:-::}"
     elif ! validate_ip "$new_through_ip" && ! [[ "$new_through_ip" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
@@ -626,7 +629,7 @@ edit_nat_server_config() {
     
     local new_remote_host
     echo -ne "出口服务器的IP地址或域名(回车默认${GREEN}${REMOTE_HOST}${NC}): "
-    read new_remote_host
+    read -r new_remote_host
     if [ -z "$new_remote_host" ]; then
         new_remote_host="$REMOTE_HOST"
     elif ! validate_single_address "$new_remote_host"; then
@@ -637,7 +640,7 @@ edit_nat_server_config() {
     local new_remote_port
     while true; do
         echo -ne "出口服务器的监听端口(回车默认${GREEN}${REMOTE_PORT}${NC}): "
-        read new_remote_port
+        read -r new_remote_port
         if [ -z "$new_remote_port" ]; then
             new_remote_port="$REMOTE_PORT"
             break
@@ -660,11 +663,7 @@ edit_nat_server_config() {
     fi
 
     # 更新基本字段
-    sed -i "s/^LISTEN_PORT=.*/LISTEN_PORT=\"$new_listen_port\"/" "$rule_file"
-    sed -i "s|^LISTEN_IP=.*|LISTEN_IP=\"$new_listen_ip\"|" "$rule_file"
-    sed -i "s|^THROUGH_IP=.*|THROUGH_IP=\"$new_through_ip\"|" "$rule_file"
-    sed -i "s/^REMOTE_HOST=.*/REMOTE_HOST=\"$new_remote_host\"/" "$rule_file"
-    sed -i "s/^REMOTE_PORT=.*/REMOTE_PORT=\"$new_remote_port\"/" "$rule_file"
+    local -a edits=(LISTEN_PORT "$new_listen_port" LISTEN_IP "$new_listen_ip" THROUGH_IP "$new_through_ip" REMOTE_HOST "$new_remote_host" REMOTE_PORT "$new_remote_port")
 
     # 转发协议编辑：both 双栈是常态，纯 TCP/纯 UDP 才需要标注
     local current_protocol="${PROTOCOL:-both}"
@@ -681,7 +680,7 @@ edit_nat_server_config() {
     esac
     local new_protocol
     while true; do
-        read -p "请输入选择(回车默认${GREEN}${proto_default}${NC}) [1-3]: " proto_choice
+        read -r -p "请输入选择(回车默认${GREEN}${proto_default}${NC}) [1-3]: " proto_choice
         [ -z "$proto_choice" ] && proto_choice="$proto_default"
         case "$proto_choice" in
             1) new_protocol="both"  ; echo -e "${GREEN}已选择: TCP+UDP 双栈${NC}"; break ;;
@@ -695,33 +694,20 @@ edit_nat_server_config() {
     if [ "$new_protocol" = "udp" ] && [ "$SECURITY_LEVEL" != "standard" ]; then
         echo -e "${YELLOW}纯 UDP 不支持 ws/tls 加密传输，已自动切换为默认传输${NC}"
         SECURITY_LEVEL="standard"
-        sed -i "s/^SECURITY_LEVEL=.*/SECURITY_LEVEL=\"standard\"/" "$rule_file"
-        sed -i "s|^TLS_SERVER_NAME=.*|TLS_SERVER_NAME=\"\"|" "$rule_file"
-        sed -i "s|^WS_PATH=.*|WS_PATH=\"\"|" "$rule_file"
-        sed -i "s|^WS_HOST=.*|WS_HOST=\"\"|" "$rule_file"
-    fi
-
-    if grep -q "^PROTOCOL=" "$rule_file"; then
-        sed -i "s/^PROTOCOL=.*/PROTOCOL=\"$new_protocol\"/" "$rule_file"
-    else
-        echo "PROTOCOL=\"$new_protocol\"" >> "$rule_file"
+        edits+=(SECURITY_LEVEL "standard" TLS_SERVER_NAME "" WS_PATH "" WS_HOST "")
     fi
 
     # 规则备注编辑
     local current_note="${RULE_NOTE:-}"
     echo -ne "规则备注(回车默认${GREEN}${current_note}${NC}): "
-    read new_note
+    read -r new_note
     new_note=$(echo "$new_note" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | cut -c1-50)
     if [ -z "$new_note" ]; then
         new_note="$current_note"
     fi
 
     # 更新或添加 RULE_NOTE 字段
-    if grep -q "^RULE_NOTE=" "$rule_file"; then
-        sed -i "s|^RULE_NOTE=.*|RULE_NOTE=\"$new_note\"|" "$rule_file"
-    else
-        echo "RULE_NOTE=\"$new_note\"" >> "$rule_file"
-    fi
+    edit_rule "$rule_file" "${edits[@]}" PROTOCOL "$new_protocol" RULE_NOTE "$new_note" || return 1
 
     # 如果是负载均衡模式，需要处理TARGET_STATES同步
     if [ "$is_balance_mode" = true ]; then
@@ -744,7 +730,8 @@ edit_nat_server_config() {
             echo ""
             echo -e "${BLUE}检测到端口变更，正在处理负载均衡配置...${NC}"
 
-            local result=$(remove_target_from_states "$TARGET_STATES" "$old_target" "$WEIGHTS")
+            local result
+            result=$(remove_target_from_states "$TARGET_STATES" "$old_target" "$WEIGHTS")
             local new_target_states_for_old_port="${result%|*}"
             local new_weights_for_old_port="${result#*|}"
 
@@ -753,7 +740,7 @@ edit_nat_server_config() {
                 remaining_count=$(echo "$new_target_states_for_old_port" | tr ',' '\n' | grep -c .)
             fi
 
-            if [ $remaining_count -le 1 ]; then
+            if [ "$remaining_count" -le 1 ]; then
                 echo -e "${YELLOW}旧端口组只剩1个目标，自动关闭负载均衡模式${NC}"
                 disable_balance_for_port "$old_listen_port"
             else
@@ -765,9 +752,7 @@ edit_nat_server_config() {
             fi
 
             # 规则变为独立规则，清空负载均衡配置
-            sed -i "s/^BALANCE_MODE=.*/BALANCE_MODE=\"off\"/" "$rule_file"
-            sed -i "s|^TARGET_STATES=.*|TARGET_STATES=\"\"|" "$rule_file"
-            sed -i "s|^WEIGHTS=.*|WEIGHTS=\"\"|" "$rule_file"
+            edit_rule "$rule_file" BALANCE_MODE "off" TARGET_STATES "" WEIGHTS "" || return 1
             echo -e "${GREEN}✓ 当前规则已设为独立规则（端口 $new_listen_port）${NC}"
 
         # 目标变更 - 同步更新负载均衡组
@@ -794,7 +779,7 @@ edit_nat_server_config() {
 # 编辑服务端服务器配置
 edit_exit_server_config() {
     local rule_file="$1"
-    read_rule_file "$rule_file"
+    read_rule_file "$rule_file" || return 1
     
     echo -e "${YELLOW}=== 编辑解密并转发服务器配置 (双端Realm架构) ===${NC}"
     echo ""
@@ -802,7 +787,7 @@ edit_exit_server_config() {
     local new_listen_port
     while true; do
         echo -ne "请输入监听端口 (回车默认${GREEN}${LISTEN_PORT}${NC}): "
-        read new_listen_port
+        read -r new_listen_port
         if [ -z "$new_listen_port" ]; then
             new_listen_port="$LISTEN_PORT"
             break
@@ -819,7 +804,7 @@ edit_exit_server_config() {
     
     local new_target_host
     echo -ne "转发目标IP地址(回车默认${GREEN}${current_target_host}${NC}): "
-    read new_target_host
+    read -r new_target_host
     if [ -z "$new_target_host" ]; then
         new_target_host="$current_target_host"
     elif ! validate_target_address "$new_target_host"; then
@@ -830,7 +815,7 @@ edit_exit_server_config() {
     local new_target_port
     while true; do
         echo -ne "转发目标业务端口(回车默认${GREEN}${current_target_port}${NC}): "
-        read new_target_port
+        read -r new_target_port
         if [ -z "$new_target_port" ]; then
             new_target_port="$current_target_port"
             break
@@ -845,14 +830,13 @@ edit_exit_server_config() {
     # 规则备注编辑
     local current_note="${RULE_NOTE:-}"
     echo -ne "规则备注(回车默认${GREEN}${current_note}${NC}): "
-    read new_note
+    read -r new_note
     new_note=$(echo "$new_note" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | cut -c1-50)
     if [ -z "$new_note" ]; then
         new_note="$current_note"
     fi
     
-    sed -i "s/^LISTEN_PORT=.*/LISTEN_PORT=\"$new_listen_port\"/" "$rule_file"
-    sed -i "s|^FORWARD_TARGET=.*|FORWARD_TARGET=\"${new_target_host}:${new_target_port}\"|" "$rule_file"
+    local -a edits=(LISTEN_PORT "$new_listen_port" FORWARD_TARGET "${new_target_host}:${new_target_port}")
 
     # 转发协议编辑：both 双栈是常态，纯 TCP/纯 UDP 才需要标注
     local current_protocol="${PROTOCOL:-both}"
@@ -869,7 +853,7 @@ edit_exit_server_config() {
     esac
     local new_protocol
     while true; do
-        read -p "请输入选择(回车默认${GREEN}${proto_default}${NC}) [1-3]: " proto_choice
+        read -r -p "请输入选择(回车默认${GREEN}${proto_default}${NC}) [1-3]: " proto_choice
         [ -z "$proto_choice" ] && proto_choice="$proto_default"
         case "$proto_choice" in
             1) new_protocol="both"  ; echo -e "${GREEN}已选择: TCP+UDP 双栈${NC}"; break ;;
@@ -883,26 +867,11 @@ edit_exit_server_config() {
     if [ "$new_protocol" = "udp" ] && [ "$SECURITY_LEVEL" != "standard" ]; then
         echo -e "${YELLOW}纯 UDP 不支持 ws/tls 加密传输，已自动切换为默认传输${NC}"
         SECURITY_LEVEL="standard"
-        sed -i "s/^SECURITY_LEVEL=.*/SECURITY_LEVEL=\"standard\"/" "$rule_file"
-        sed -i "s|^TLS_SERVER_NAME=.*|TLS_SERVER_NAME=\"\"|" "$rule_file"
-        sed -i "s|^TLS_CERT_PATH=.*|TLS_CERT_PATH=\"\"|" "$rule_file"
-        sed -i "s|^TLS_KEY_PATH=.*|TLS_KEY_PATH=\"\"|" "$rule_file"
-        sed -i "s|^WS_PATH=.*|WS_PATH=\"\"|" "$rule_file"
-        sed -i "s|^WS_HOST=.*|WS_HOST=\"\"|" "$rule_file"
-    fi
-
-    if grep -q "^PROTOCOL=" "$rule_file"; then
-        sed -i "s/^PROTOCOL=.*/PROTOCOL=\"$new_protocol\"/" "$rule_file"
-    else
-        echo "PROTOCOL=\"$new_protocol\"" >> "$rule_file"
+        edits+=(SECURITY_LEVEL "standard" TLS_SERVER_NAME "" TLS_CERT_PATH "" TLS_KEY_PATH "" WS_PATH "" WS_HOST "")
     fi
 
     # 更新或添加 RULE_NOTE 字段
-    if grep -q "^RULE_NOTE=" "$rule_file"; then
-        sed -i "s|^RULE_NOTE=.*|RULE_NOTE=\"$new_note\"|" "$rule_file"
-    else
-        echo "RULE_NOTE=\"$new_note\"" >> "$rule_file"
-    fi
+    edit_rule "$rule_file" "${edits[@]}" PROTOCOL "$new_protocol" RULE_NOTE "$new_note" || return 1
     
     echo ""
     echo -e "${GREEN}✓ 配置已更新${NC}"
@@ -920,7 +889,7 @@ interactive_add_rule() {
     echo ""
     local RULE_ROLE
     while true; do
-        read -p "请输入数字 [1-2]: " RULE_ROLE
+        read -r -p "请输入数字 [1-2]: " RULE_ROLE
         case $RULE_ROLE in
             1)
                 echo -e "${GREEN}已选择: 中转服务器${NC}"
@@ -1040,7 +1009,7 @@ delete_rule() {
             fi
             echo ""
 
-            read -p "确认删除此规则？(y/n): " confirm
+            read -r -p "确认删除此规则？(y/n): " confirm
             if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
                 echo "删除已取消"
                 return 1
@@ -1057,7 +1026,8 @@ delete_rule() {
 
                 local deleted_target="${deleted_remote_host}:${deleted_remote_port}"
 
-                local result=$(remove_target_from_states "$deleted_target_states" "$deleted_target" "$deleted_weights")
+                local result
+                result=$(remove_target_from_states "$deleted_target_states" "$deleted_target" "$deleted_weights")
                 local new_target_states="${result%|*}"
                 local new_weights="${result#*|}"
 
@@ -1066,7 +1036,7 @@ delete_rule() {
                     remaining_count=$(echo "$new_target_states" | tr ',' '\n' | grep -c .)
                 fi
 
-                if [ $remaining_count -le 1 ]; then
+                if [ "$remaining_count" -le 1 ]; then
                     echo -e "${YELLOW}只剩1个目标，自动关闭负载均衡模式${NC}"
                     disable_balance_for_port "$deleted_listen_port"
                 else
@@ -1100,7 +1070,8 @@ delete_rule() {
 batch_delete_rules() {
     local rule_ids="$1"
 
-    local validation_result=$(validate_rule_ids "$rule_ids")
+    local validation_result
+    validation_result=$(validate_rule_ids "$rule_ids")
     IFS='|' read -r valid_count invalid_count valid_ids invalid_ids <<< "$validation_result"
 
     if [ "$invalid_count" -gt 0 ]; then
@@ -1126,7 +1097,7 @@ batch_delete_rules() {
     done
     echo ""
 
-    read -p "确认删除以上 $valid_count 个规则？(y/n): " confirm
+    read -r -p "确认删除以上 $valid_count 个规则？(y/n): " confirm
     if [[ "$confirm" =~ ^[Yy]$ ]]; then
         local deleted_count=0
         for id in "${valid_ids_array[@]}"; do
@@ -1168,7 +1139,7 @@ toggle_rule() {
             echo -e "${YELLOW}正在启用规则: $RULE_NAME${NC}"
         fi
 
-        sed -i "s/^ENABLED=.*/ENABLED=\"$new_status\"/" "$rule_file"
+        edit_rule "$rule_file" ENABLED "$new_status" || return 1
 
         if [ "$new_status" = "true" ]; then
             echo -e "${GREEN}✓ 规则已启用${NC}"
@@ -1202,15 +1173,16 @@ export_config_package() {
     echo -e "${YELLOW}=== 导出配置包 ===${NC}"
     echo ""
 
-    local rules_count=$(get_active_rules_count)
+    local rules_count
+    rules_count=$(get_active_rules_count)
 
     local has_manager_conf=false
     [ -f "$MANAGER_CONF" ] && has_manager_conf=true
 
-    if [ $rules_count -eq 0 ] && [ "$has_manager_conf" = false ]; then
+    if [ "$rules_count" -eq 0 ]; then
         echo -e "${RED}没有可导出的配置数据${NC}"
         echo ""
-        read -p "按回车键返回..."
+        read -r -p "按回车键返回..."
         return 1
     fi
 
@@ -1221,19 +1193,21 @@ export_config_package() {
     echo -e "  备注权重: ${GREEN}完整保留${NC}"
     echo ""
 
-    read -p "确认导出配置包？(y/n): " confirm
+    read -r -p "确认导出配置包？(y/n): " confirm
     if ! echo "$confirm" | grep -qE "^[Yy]$"; then
         echo -e "${BLUE}已取消导出操作${NC}"
-        read -p "按回车键返回..."
+        read -r -p "按回车键返回..."
         return
     fi
 
     local export_dir="/usr/local/bin"
-    local timestamp=$(get_gmt8_time '+%Y%m%d_%H%M%S')
+    local timestamp
+    timestamp=$(get_gmt8_time '+%Y%m%d_%H%M%S')
     local export_filename="xwPF_config_${timestamp}.tar.gz"
     local export_path="${export_dir}/${export_filename}"
 
-    local temp_dir=$(mktemp -d)
+    local temp_dir
+    temp_dir=$(mktemp -d) || return 1
     local package_dir="${temp_dir}/xwPF_config"
     mkdir -p "$package_dir"
 
@@ -1242,7 +1216,7 @@ export_config_package() {
 
     generate_export_metadata "${package_dir}/metadata.txt" "$rules_count"
 
-    if [ $rules_count -gt 0 ]; then
+    if [ "$rules_count" -gt 0 ]; then
         mkdir -p "${package_dir}/rules"
         cp "${RULES_DIR}"/rule-*.conf "${package_dir}/rules/" 2>/dev/null
         echo -e "${GREEN}✓${NC} 已收集 $rules_count 个规则文件"
@@ -1266,7 +1240,8 @@ export_config_package() {
 
     # 导出运行时MPTCP端点配置，便于在新环境中快速恢复
     if command -v ip >/dev/null 2>&1 && /usr/bin/ip mptcp endpoint show >/dev/null 2>&1; then
-        local endpoints_output=$(/usr/bin/ip mptcp endpoint show 2>/dev/null)
+        local endpoints_output
+        endpoints_output=$(/usr/bin/ip mptcp endpoint show 2>/dev/null)
         if [ -n "$endpoints_output" ]; then
             echo "$endpoints_output" > "${package_dir}/mptcp_endpoints.conf"
             echo -e "${GREEN}✓${NC} 已收集MPTCP端点配置"
@@ -1274,8 +1249,7 @@ export_config_package() {
     fi
 
     echo -e "${YELLOW}正在创建压缩包...${NC}"
-    cd "$temp_dir"
-    if tar -czf "$export_path" xwPF_config/ >/dev/null 2>&1; then
+    if [[ ! -e $export_path && ! -L $export_path ]] && (umask 077; tar -C "$temp_dir" -czf "$export_path" xwPF_config/ >/dev/null 2>&1); then
         echo -e "${GREEN}✓ 配置包导出成功${NC}"
         echo ""
         echo -e "${BLUE}导出信息：${NC}"
@@ -1285,14 +1259,14 @@ export_config_package() {
     else
         echo -e "${RED}✗ 配置包创建失败${NC}"
         rm -rf "$temp_dir"
-        read -p "按回车键返回..."
+        read -r -p "按回车键返回..."
         return 1
     fi
 
     rm -rf "$temp_dir"
 
     echo ""
-    read -p "按回车键返回..."
+    read -r -p "按回车键返回..."
 }
 
 export_config_with_view() {
@@ -1312,7 +1286,7 @@ export_config_with_view() {
     echo -e "${GREEN}1.${NC}  一键导出为压缩包 "
     echo -e "${GREEN}0.${NC} 返回菜单"
     echo ""
-    read -p "请输入选择 [0-1]: " export_choice
+    read -r -p "请输入选择 [0-1]: " export_choice
     echo ""
 
     case $export_choice in
@@ -1323,7 +1297,7 @@ export_config_with_view() {
             ;;
         *)
             echo -e "${RED}无效选择${NC}"
-            read -p "按回车键继续..."
+            read -r -p "按回车键继续..."
             ;;
     esac
 }
@@ -1331,9 +1305,10 @@ export_config_with_view() {
 # 验证逻辑，返回配置目录路径供后续使用
 validate_config_package_content() {
     local package_file="$1"
-    local temp_dir=$(mktemp -d)
+    local temp_dir
+    temp_dir=$(mktemp -d) || return 1
 
-    if ! tar -xzf "$package_file" -C "$temp_dir" >/dev/null 2>&1; then
+    if ! safe_extract_tar "$package_file" "$temp_dir"; then
         rm -rf "$temp_dir"
         return 1
     fi
@@ -1359,35 +1334,40 @@ import_config_package() {
     echo -e "${YELLOW}=== 导入配置包 ===${NC}"
     echo ""
 
-    read -p "请输入配置包的完整路径：" package_path
+    read -r -p "请输入配置包的完整路径：" package_path
     echo ""
 
     if [ -z "$package_path" ]; then
         echo -e "${BLUE}已取消操作${NC}"
-        read -p "按回车键返回..."
+        read -r -p "按回车键返回..."
         return
     fi
 
     if [ ! -f "$package_path" ]; then
         echo -e "${RED}文件不存在: $package_path${NC}"
-        read -p "按回车键返回..."
+        read -r -p "按回车键返回..."
         return
     fi
 
     echo -e "${YELLOW}正在验证配置包...${NC}"
-    local config_dir=$(validate_config_package_content "$package_path")
+    local config_dir
+    config_dir=$(validate_config_package_content "$package_path")
     if [ $? -ne 0 ] || [ -z "$config_dir" ]; then
         echo -e "${RED}无效的配置包文件${NC}"
-        read -p "按回车键返回..."
+        read -r -p "按回车键返回..."
         return
     fi
 
-    local selected_filename=$(basename "$package_path")
+    local selected_filename
+    selected_filename=$(basename "$package_path")
 
     echo -e "${BLUE}配置包: ${GREEN}$selected_filename${NC}"
 
     if [ -f "${config_dir}/metadata.txt" ]; then
-        source "${config_dir}/metadata.txt"
+        # parse_kv_file assigns the full metadata schema in this local scope.
+        # shellcheck disable=SC2034
+        local EXPORT_TIME SCRIPT_VERSION RULES_COUNT EXPORT_HOST HAS_MANAGER_CONF HAS_HEALTH_STATUS PACKAGE_VERSION
+        parse_kv_file "${config_dir}/metadata.txt" metadata || { rm -rf "$(dirname "$config_dir")"; return 1; }
         echo -e "${BLUE}配置包信息：${NC}"
         echo -e "  导出时间: ${GREEN}$EXPORT_TIME${NC}"
         echo -e "  脚本版本: ${GREEN}$SCRIPT_VERSION${NC}"
@@ -1395,90 +1375,35 @@ import_config_package() {
         echo ""
     fi
 
-    local current_rules=$(get_active_rules_count)
+    local current_rules
+    current_rules=$(get_active_rules_count)
 
     echo -e "${YELLOW}当前规则数量: $current_rules${NC}"
     echo -e "${YELLOW}即将导入规则: $RULES_COUNT${NC}"
     echo ""
-    echo -e "${RED}警告: 导入操作将覆盖所有现有配置！${NC}"
+    echo -e "${RED}警告: 导入操作将替换全部转发规则！${NC}"
     echo ""
 
-    read -p "确认导入配置包？(y/n): " confirm
+    read -r -p "确认导入配置包？(y/n): " confirm
     if ! echo "$confirm" | grep -qE "^[Yy]$"; then
         echo -e "${BLUE}已取消导入操作${NC}"
         rm -rf "$(dirname "$config_dir")"
-        read -p "按回车键返回..."
+        read -r -p "按回车键返回..."
         return
     fi
 
     echo ""
     echo -e "${YELLOW}正在导入配置...${NC}"
 
-    echo -e "${BLUE}正在清理现有配置...${NC}"
-    if [ -d "$RULES_DIR" ]; then
-        rm -f "${RULES_DIR}"/rule-*.conf 2>/dev/null
-    fi
-    rm -f "$MANAGER_CONF" 2>/dev/null
-    rm -f "$HEALTH_STATUS_FILE" 2>/dev/null
-
-    init_rules_dir
-
-    local imported_count=0
-
-    if [ -d "${config_dir}/rules" ]; then
-        for rule_file in "${config_dir}/rules"/rule-*.conf; do
-            if [ -f "$rule_file" ]; then
-                local rule_name=$(basename "$rule_file")
-                cp "$rule_file" "${RULES_DIR}/"
-                imported_count=$((imported_count + 1))
-                echo -e "${GREEN}✓${NC} 恢复规则文件: $rule_name"
-            fi
-        done
-    fi
-
-    if [ -f "${config_dir}/manager.conf" ]; then
-        cp "${config_dir}/manager.conf" "$MANAGER_CONF"
-        echo -e "${GREEN}✓${NC} 恢复管理配置文件"
-    fi
-
-    if [ -f "${config_dir}/health_status.conf" ]; then
-        cp "${config_dir}/health_status.conf" "$HEALTH_STATUS_FILE"
-        echo -e "${GREEN}✓${NC} 恢复健康状态文件"
-    fi
-
-    if [ -f "${config_dir}/90-enable-MPTCP.conf" ]; then
-        local mptcp_conf="/etc/sysctl.d/90-enable-MPTCP.conf"
-        cp "${config_dir}/90-enable-MPTCP.conf" "$mptcp_conf"
-        echo -e "${GREEN}✓${NC} 恢复MPTCP系统配置文件"
-        sysctl -p "$mptcp_conf" >/dev/null 2>&1
-    fi
-
-    # 解析MPTCP端点配置格式，支持三种端点模式
-    if [ -f "${config_dir}/mptcp_endpoints.conf" ] && command -v ip >/dev/null 2>&1; then
-        echo -e "${YELLOW}正在恢复MPTCP端点配置...${NC}"
-        /usr/bin/ip mptcp endpoint flush 2>/dev/null
-
-        while IFS= read -r line; do
-            if [ -n "$line" ]; then
-                local addr=$(echo "$line" | awk '{print $1}')
-                local dev=$(echo "$line" | awk '/dev/ {for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
-
-                local flags=""
-                if echo "$line" | grep -q "subflow.*fullmesh"; then
-                    flags="subflow fullmesh"
-                elif echo "$line" | grep -q "subflow.*backup"; then
-                    flags="subflow backup"
-                elif echo "$line" | grep -q "signal"; then
-                    flags="signal"
-                fi
-
-                if [ -n "$addr" ] && [ -n "$dev" ] && [ -n "$flags" ]; then
-                    /usr/bin/ip mptcp endpoint add "$addr" dev "$dev" $flags 2>/dev/null
-                fi
-            fi
-        done < "${config_dir}/mptcp_endpoints.conf"
-        echo -e "${GREEN}✓${NC} 恢复MPTCP端点配置"
-    fi
+    # Stage on the target filesystem. Never restore external sysctls, interfaces or runtime state.
+    local stage rule_file imported_count=0
+    stage=$(mktemp -d "$CONFIG_DIR/.rules.XXXXXXXX") || return 1
+    for rule_file in "$config_dir"/rules/rule-*.conf; do
+        install -m 600 "$rule_file" "$stage/" || { rm -rf "$stage"; return 1; }
+        imported_count=$((imported_count + 1))
+    done
+    replace_rules_dir "$stage" || return 1
+    echo '仅恢复转发规则，MPTCP 系统配置和健康状态不从外部导入。'
 
     rm -rf "$(dirname "$config_dir")"
 
@@ -1494,7 +1419,7 @@ import_config_package() {
     fi
 
     echo ""
-    read -p "按回车键返回..."
+    read -r -p "按回车键返回..."
 }
 
 get_proxy_mode_display() {
@@ -1562,7 +1487,8 @@ proxy_management_menu() {
         echo ""
 
         local config_file="/etc/realm/config.json"
-        local global_send_proxy=$(jq -r '.network.send_proxy // false' "$config_file" 2>/dev/null)
+        local global_send_proxy
+        global_send_proxy=$(jq -r '.network.send_proxy // false' "$config_file" 2>/dev/null)
         if [ "$global_send_proxy" = "true" ]; then
             echo -e "${GREEN}全局[开启]${NC}"
         else
@@ -1574,13 +1500,13 @@ proxy_management_menu() {
 
         if ! list_rules_with_info "proxy"; then
             echo ""
-            read -p "按回车键返回..."
+            read -r -p "按回车键返回..."
             return
         fi
 
         echo ""
         echo "多ID使用逗号,分隔"
-        read -p "请输入要配置的规则ID（输入0切换全局状态）: " rule_input
+        read -r -p "请输入要配置的规则ID（输入0切换全局状态）: " rule_input
         if [ -z "$rule_input" ]; then
             return
         fi
@@ -1589,8 +1515,10 @@ proxy_management_menu() {
         if [ "$rule_input" = "0" ]; then
             echo ""
             local config_file="/etc/realm/config.json"
-            local current_status=$(jq -r '.network.send_proxy // false' "$config_file" 2>/dev/null)
-            local temp_config=$(mktemp)
+            local current_status
+            current_status=$(jq -r '.network.send_proxy // false' "$config_file" 2>/dev/null)
+            local temp_config
+            temp_config=$(mktemp "$config_file.XXXXXXXX") || return 1
 
             if [ "$current_status" = "true" ]; then
                 echo -e "${YELLOW}关闭全局Proxy Protocol...${NC}"
@@ -1598,7 +1526,7 @@ proxy_management_menu() {
                     del(.network.send_proxy_version) |
                     del(.network.accept_proxy) |
                     del(.network.accept_proxy_timeout)' "$config_file" > "$temp_config"
-                mv "$temp_config" "$config_file"
+                publish_realm_config "$temp_config" "$config_file" || return 1
                 echo -e "${GREEN}✓ 已关闭全局Proxy Protocol${NC}"
             else
                 echo -e "${YELLOW}开启全局Proxy Protocol...${NC}"
@@ -1606,13 +1534,13 @@ proxy_management_menu() {
                     .network.send_proxy_version = 2 |
                     .network.accept_proxy = true |
                     .network.accept_proxy_timeout = 5' "$config_file" > "$temp_config"
-                mv "$temp_config" "$config_file"
+                publish_realm_config "$temp_config" "$config_file" || return 1
                 echo -e "${GREEN}✓ 已开启全局Proxy Protocol${NC}"
             fi
 
-            restart_realm_service true
+            svc_restart || return 1
 
-            read -p "按回车键继续..."
+            read -r -p "按回车键继续..."
             continue
         fi
 
@@ -1623,7 +1551,7 @@ proxy_management_menu() {
         echo -e "${GREEN}3.${NC} 协议v2"
         echo ""
 
-        read -p "请选择协议版本（回车默认v2） [1-3]: " version_choice
+        read -r -p "请选择协议版本（回车默认v2） [1-3]: " version_choice
         if [ -z "$version_choice" ]; then
             version_choice="3"
         fi
@@ -1638,7 +1566,7 @@ proxy_management_menu() {
                     echo -e "${RED}无效的规则ID${NC}"
                 fi
             fi
-            read -p "按回车键继续..."
+            read -r -p "按回车键继续..."
             continue
         fi
 
@@ -1649,7 +1577,7 @@ proxy_management_menu() {
         echo -e "${GREEN}3.${NC} 双向 (send + accept)"
         echo ""
 
-        read -p "请选择方向 [1-3]: " direction_choice
+        read -r -p "请选择方向 [1-3]: " direction_choice
         if [ -z "$direction_choice" ]; then
             continue
         fi
@@ -1663,7 +1591,7 @@ proxy_management_menu() {
                 echo -e "${RED}无效的规则ID${NC}"
             fi
         fi
-        read -p "按回车键继续..."
+        read -r -p "按回车键继续..."
     done
 }
 
@@ -1672,7 +1600,8 @@ batch_set_proxy_mode() {
     local version_choice="$2"
     local direction_choice="$3"
 
-    local validation_result=$(validate_rule_ids "$rule_ids")
+    local validation_result
+    validation_result=$(validate_rule_ids "$rule_ids")
     IFS='|' read -r valid_count invalid_count valid_ids invalid_ids <<< "$validation_result"
 
     if [ "$invalid_count" -gt 0 ]; then
@@ -1698,7 +1627,7 @@ batch_set_proxy_mode() {
     done
     echo ""
 
-    read -p "确认为以上 $valid_count 个规则设置Proxy模式？(y/n): " confirm
+    read -r -p "确认为以上 $valid_count 个规则设置Proxy模式？(y/n): " confirm
     if [[ "$confirm" =~ ^[Yy]$ ]]; then
         local success_count=0
         for id in "${valid_ids_array[@]}"; do
@@ -1745,8 +1674,10 @@ set_proxy_mode() {
 
     if [ "$version_choice" = "off" ]; then
         local new_mode="off"
-        local mode_display=$(get_proxy_mode_display "$new_mode")
-        local mode_color=$(get_proxy_mode_color "$new_mode")
+        local mode_display
+        mode_display=$(get_proxy_mode_display "$new_mode")
+        local mode_color
+        mode_color=$(get_proxy_mode_color "$new_mode")
 
         if [ "$batch_mode" != "batch" ]; then
             echo -e "${YELLOW}正在为规则 '$RULE_NAME' 关闭Proxy功能${NC}"
@@ -1795,8 +1726,10 @@ set_proxy_mode() {
     esac
 
     local new_mode="${version}_${direction}"
-    local mode_display=$(get_proxy_mode_display "$new_mode")
-    local mode_color=$(get_proxy_mode_color "$new_mode")
+    local mode_display
+    mode_display=$(get_proxy_mode_display "$new_mode")
+    local mode_color
+    mode_color=$(get_proxy_mode_color "$new_mode")
 
     if [ "$batch_mode" != "batch" ]; then
         echo -e "${YELLOW}正在为规则 '$RULE_NAME' 设置Proxy模式为: ${mode_color}$mode_display${NC}"
@@ -1821,15 +1754,7 @@ set_proxy_mode() {
 update_proxy_mode_in_file() {
     local rule_file="$1"
     local new_mode="$2"
-    local temp_file="${rule_file}.tmp.$$"
-
-    if grep -q "^PROXY_MODE=" "$rule_file"; then
-        grep -v "^PROXY_MODE=" "$rule_file" > "$temp_file"
-        echo "PROXY_MODE=\"$new_mode\"" >> "$temp_file"
-        mv "$temp_file" "$rule_file"
-    else
-        echo "PROXY_MODE=\"$new_mode\"" >> "$rule_file"
-    fi
+    edit_rule "$rule_file" PROXY_MODE "$new_mode"
 }
 
 restart_service_for_proxy() {
@@ -1852,7 +1777,7 @@ load_balance_management_menu() {
         if [ ! -d "$RULES_DIR" ] || [ -z "$(ls -A "$RULES_DIR"/*.conf 2>/dev/null)" ]; then
             echo -e "${YELLOW}暂无转发规则，请先创建转发规则${NC}"
             echo ""
-            read -p "按回车键返回..."
+            read -r -p "按回车键返回..."
             return
         fi
 
@@ -1910,11 +1835,12 @@ load_balance_management_menu() {
             IFS=',' read -ra targets <<< "${port_groups[$port_key]}"
             local target_count=${#targets[@]}
 
-            if [ $target_count -gt 1 ]; then
+            if [ "$target_count" -gt 1 ]; then
                 has_balance_groups=true
 
                 local balance_mode="${port_balance_modes[$port_key]}"
-                local balance_info=$(get_balance_info_display "${port_groups[$port_key]}" "$balance_mode")
+                local balance_info
+                balance_info=$(get_balance_info_display "${port_groups[$port_key]}" "$balance_mode")
 
                 # 显示端口组标题
                 echo -e "  ${BLUE}端口 $port_key${NC}: ${GREEN}${port_configs[$port_key]}${NC} [$balance_info] - $target_count个服务器"
@@ -1963,9 +1889,10 @@ load_balance_management_menu() {
                         local node_status="healthy"
 
                         if [ -f "$health_status_file" ]; then
-                            local host_only=$(echo "$target" | cut -d':' -f1)
-                            local health_key="*|${host_only}"
-                            local found_status=$(grep "^.*|${host_only}|" "$health_status_file" 2>/dev/null | cut -d'|' -f3 | head -1)
+                            local host_only
+                            host_only=$(echo "$target" | cut -d':' -f1)
+                            local found_status
+                            found_status=$(grep "^.*|${host_only}|" "$health_status_file" 2>/dev/null | cut -d'|' -f3 | head -1)
                             if [ "$found_status" = "failed" ]; then
                                 node_status="failed"
                             fi
@@ -1992,7 +1919,7 @@ load_balance_management_menu() {
             echo -e "${YELLOW}暂无符合条件的负载均衡组${NC}"
             echo -e "${BLUE}提示: 只显示单端口有至少两台服务器的中转规则${NC}"
             echo ""
-            read -p "按回车键返回..."
+            read -r -p "按回车键返回..."
             return
         fi
 
@@ -2004,7 +1931,7 @@ load_balance_management_menu() {
         echo -e "${RED}0.${NC} 返回上级菜单"
         echo ""
 
-        read -p "请输入选择 [0-3]: " choice
+        read -r -p "请输入选择 [0-3]: " choice
         echo ""
 
         case $choice in
@@ -2026,7 +1953,7 @@ load_balance_management_menu() {
                 ;;
             *)
                 echo -e "${RED}无效选择，请输入 0-3${NC}"
-                read -p "按回车键继续..."
+                read -r -p "按回车键继续..."
                 ;;
         esac
     done
@@ -2139,14 +2066,14 @@ switch_balance_mode() {
             echo -e "${YELLOW}如果您需要添加更多目标服务器：${NC}"
             echo -e "${BLUE}  请到 '转发配置管理' → '添加转发规则' 创建更多规则${NC}"
             echo ""
-            read -p "按回车键返回..."
+            read -r -p "按回车键返回..."
             return
         fi
 
         echo ""
         echo -e "${WHITE}注意: 负载均衡模式将应用到选定端口组的所有相关规则${NC}"
         echo ""
-        read -p "请输入规则编号 [1-${#rule_ports[@]}] (或按回车返回): " choice
+        read -r -p "请输入规则编号 [1-${#rule_ports[@]}] (或按回车返回): " choice
 
         if [ -z "$choice" ]; then
             return
@@ -2155,7 +2082,7 @@ switch_balance_mode() {
         # 验证数字输入
         if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt ${#rule_ports[@]} ]; then
             echo -e "${RED}无效的规则编号${NC}"
-            read -p "按回车键继续..."
+            read -r -p "按回车键继续..."
             continue
         fi
 
@@ -2174,7 +2101,7 @@ switch_balance_mode() {
         echo -e "${BLUE}3.${NC} IP哈希 (iphash)"
         echo ""
 
-        read -p "请输入选择 [1-3]: " mode_choice
+        read -r -p "请输入选择 [1-3]: " mode_choice
 
         local new_mode=""
         local mode_display=""
@@ -2193,7 +2120,7 @@ switch_balance_mode() {
                 ;;
             *)
                 echo -e "${RED}无效选择${NC}"
-                read -p "按回车键继续..."
+                read -r -p "按回车键继续..."
                 continue
                 ;;
         esac
@@ -2203,7 +2130,7 @@ switch_balance_mode() {
         for rule_file in "${RULES_DIR}"/rule-*.conf; do
             if [ -f "$rule_file" ]; then
                 if read_rule_file "$rule_file" && [ "$RULE_ROLE" = "1" ] && [ "$LISTEN_PORT" = "$selected_port" ]; then
-                    sed -i "s/^BALANCE_MODE=.*/BALANCE_MODE=\"$new_mode\"/" "$rule_file"
+                    edit_rule "$rule_file" BALANCE_MODE "$new_mode" || return 1
                     updated_count=$((updated_count + 1))
                 fi
             fi
@@ -2223,7 +2150,7 @@ switch_balance_mode() {
             echo -e "${RED}✗ 未找到相关规则文件${NC}"
         fi
 
-        read -p "按回车键继续..."
+        read -r -p "按回车键继续..."
     done
 }
 
@@ -2325,14 +2252,14 @@ weight_management_menu() {
             echo -e "${YELLOW}如果您有多目标规则但未启用负载均衡：${NC}"
             echo -e "  请先选择 '切换负载均衡模式' 启用负载均衡，然后再配置权重"
             echo ""
-            read -p "按回车键返回..."
+            read -r -p "按回车键返回..."
             return
         fi
 
         echo ""
         echo -e "${GRAY}注意: 只有多个目标服务器的规则组才需要权重配置${NC}"
         echo ""
-        read -p "请输入规则编号 [1-${#rule_ports[@]}] (或按回车返回): " selected_number
+        read -r -p "请输入规则编号 [1-${#rule_ports[@]}] (或按回车返回): " selected_number
 
         if [ -z "$selected_number" ]; then
             break
@@ -2341,7 +2268,7 @@ weight_management_menu() {
         # 验证数字输入
         if ! [[ "$selected_number" =~ ^[0-9]+$ ]] || [ "$selected_number" -lt 1 ] || [ "$selected_number" -gt ${#rule_ports[@]} ]; then
             echo -e "${RED}无效的规则编号${NC}"
-            read -p "按回车键继续..."
+            read -r -p "按回车键继续..."
             continue
         fi
 
@@ -2396,16 +2323,16 @@ configure_port_group_weights() {
     echo -e "${WHITE}权重范围: 1-10，数值越大分配流量越多${NC}"
     echo ""
 
-    read -p "权重序列: " weight_input
+    read -r -p "权重序列: " weight_input
 
     if [ -z "$weight_input" ]; then
         echo -e "${YELLOW}未输入权重，保持原配置${NC}"
-        read -p "按回车键返回..."
+        read -r -p "按回车键返回..."
         return
     fi
 
     if ! validate_weight_input "$weight_input" "$target_count"; then
-        read -p "按回车键返回..."
+        read -r -p "按回车键返回..."
         return
     fi
 
@@ -2460,11 +2387,9 @@ preview_port_group_weight_config() {
 
     # 获取当前权重（从第一个相关规则文件读取）
     local current_weights
-    local first_rule_file=""
     for rule_file in "${RULES_DIR}"/rule-*.conf; do
         if [ -f "$rule_file" ]; then
             if read_rule_file "$rule_file" && [ "$RULE_ROLE" = "1" ] && [ "$LISTEN_PORT" = "$port" ]; then
-                first_rule_file="$rule_file"
                 if [ -n "$WEIGHTS" ]; then
                     if [[ "$WEIGHTS" == *","* ]]; then
                         # 完整权重字符串
@@ -2528,14 +2453,14 @@ preview_port_group_weight_config() {
     done
 
     echo ""
-    read -p "确认应用此配置? [y/n]: " confirm
+    read -r -p "确认应用此配置? [y/n]: " confirm
 
     if [[ "$confirm" =~ ^[Yy]$ ]]; then
         # 应用权重配置到该端口的所有相关规则
         apply_port_group_weight_config "$port" "$weight_input"
     else
         echo -e "${YELLOW}已取消配置更改${NC}"
-        read -p "按回车键返回..."
+        read -r -p "按回车键返回..."
     fi
 }
 
@@ -2577,21 +2502,7 @@ apply_port_group_weight_config() {
                     target_weight="${weight_array[$rule_index]:-1}"
                 fi
 
-                if grep -q "^WEIGHTS=" "$rule_file"; then
-                    # 更新现有的WEIGHTS字段
-                    if command -v sed >/dev/null 2>&1; then
-                        sed -i.bak "s/^WEIGHTS=.*/WEIGHTS=\"$target_weight\"/" "$rule_file" && rm -f "$rule_file.bak"
-                    else
-                        # 如果没有sed，使用awk替代
-                        awk -v new_weights="WEIGHTS=\"$target_weight\"" '
-                            /^WEIGHTS=/ { print new_weights; next }
-                            { print }
-                        ' "$rule_file" > "$rule_file.tmp" && mv "$rule_file.tmp" "$rule_file"
-                    fi
-                else
-                    # 如果没有WEIGHTS字段，在文件末尾添加
-                    echo "WEIGHTS=\"$target_weight\"" >> "$rule_file"
-                fi
+                edit_rule "$rule_file" WEIGHTS "$target_weight" || return 1
                 updated_count=$((updated_count + 1))
             fi
         fi
@@ -2610,5 +2521,5 @@ apply_port_group_weight_config() {
         echo -e "${RED}✗ 未找到相关规则文件${NC}"
     fi
 
-    read -p "按回车键返回..."
+    read -r -p "按回车键返回..."
 }

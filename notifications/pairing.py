@@ -15,7 +15,7 @@ from singbox_node import Refused, encode, require, write
 
 SSH = Path('/root/.ssh')
 HOST_KEY = Path('/etc/ssh/ssh_host_ed25519_key.pub')
-INSTALL = 'https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh'
+PIN = Path(__file__).resolve().parents[1] / 'release.pin'
 ID = r'[0-9a-f]{16}'
 TTL = 300
 
@@ -81,7 +81,12 @@ def begin(root, name, host, port):
         expires = int(time.time()) + TTL
         identity.rename(folder / 'identity')
         write(folder / 'pending.json', encode(dict(name=name, host=host, port=port, expires=expires)))
-    command = f"curl -q -fsSL --proto '=https' --proto-redir '=https' {INSTALL} | bash -s -- --join {expires} {key}"
+    # A local installation never needs an unauthenticated bootstrap.
+    command = f'/usr/local/bin/dog device join {expires} {key}'
+    if PIN.is_file():
+        pin = PIN.read_text().strip()
+        require(re.fullmatch(r'v[0-9]+[.][0-9]+[.][0-9]+ [0-9a-f]{64}', pin), '发布目标无效。')
+        command = f'bash ./install.sh --release {pin} --join {expires} {key}'
     return token, command
 
 
@@ -111,7 +116,7 @@ def options(root, token):
             stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
         require(valid and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
                 '请检查专用密钥目录和文件的类型、所有者与权限。')
-    return ['-F', '/dev/null', '-i', str(folder / 'identity'), '-oIdentitiesOnly=yes',
+    return ['-i', str(folder / 'identity'), '-oIdentitiesOnly=yes',
             '-oIdentityAgent=none', '-oPreferredAuthentications=publickey',
             '-oGlobalKnownHostsFile=/dev/null', '-oCheckHostIP=no', '-oHostKeyAlgorithms=ssh-ed25519',
             '-oHostKeyAlias=dog-' + token, '-oUserKnownHostsFile=' + str(folder / 'known_hosts')]

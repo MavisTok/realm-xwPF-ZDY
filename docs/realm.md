@@ -27,14 +27,14 @@
 
 | 要做的事 | 在 `pf` 中选择 |
 | --- | --- |
-| 安装或更新程序和脚本 | **1** |
+| 安装或更新固定版本的 Realm | **1** |
 | 导出配置包、恢复配置或导入原生 Realm 配置 | **2 → 1** |
 | 新增或编辑规则 | **2 → 2** 新增，**2 → 3** 编辑 |
 | 删除或暂停规则 | **2 → 4** 删除，**2 → 5** 启用或禁用 |
 | 管理负载均衡 | **2 → 6** |
 | 配置 MPTCP 或 Proxy Protocol | **2 → 7** 配置 MPTCP，**2 → 8** 配置 Proxy Protocol |
 | 管理服务 | **3** 重启，**4** 停止，**5** 查看日志 |
-| 安装或打开流量狗 | **6** |
+| 打开已安装的流量狗 | **6** |
 | 测试中转链路 | **7** |
 | 卸载 | **8** |
 
@@ -107,11 +107,11 @@
 
 ## 离线安装
 
-目标机无法访问 GitHub 时，先在联网设备上准备以下文件。目标机需预装 Bash、`curl`、`wget`、`tar`、`grep`、`cut`、`bc` 和 `jq`。测速等按需下载的功能还需要相应脚本和依赖。
+目标机需预装 Bash、Python 3.9+、`sha256sum`、`curl`、`tar`、`bc`、`jq` 等依赖。
 
-1. 下载本仓库的 [xwPF.sh](../xwPF.sh) 和 [lib 目录](../lib) 中的全部模块。将脚本放到 `/usr/local/bin/xwPF.sh`，将 `core.sh`、`rules.sh`、`server.sh`、`realm.sh` 和 `ui.sh` 放到 `/usr/local/bin/lib/`。
-2. 在目标机执行 `uname -m`，按下表从 [Realm Releases](https://github.com/zhboner/realm/releases/latest) 下载对应压缩包，上传到目标机的独立临时目录。
-3. 在目标机执行下方命令，选择 **1**。如果提示更新脚本，输入 `n`。出现离线安装提示时，输入压缩包的完整路径。
+1. 按[安全安装与迁移](security.md)核验并解压完整包或 `xwPF.tar.gz`，保留原目录结构。
+2. 用 `uname -m` 确认架构，按 `lib/core.sh` 的 `REALM_VERSION` 从 [Realm Releases](https://github.com/zhboner/realm/releases) 下载对应压缩包。
+3. 在已校验的脚本目录中执行下方命令。出现离线安装提示时输入 Realm 压缩包的完整路径。
 
 | `uname -m` | 压缩包 |
 | --- | --- |
@@ -121,9 +121,7 @@
 | `armv6l` | `realm-arm-unknown-linux-musleabihf.tar.gz` |
 
 ```bash
-chmod +x /usr/local/bin/xwPF.sh
-ln -s /usr/local/bin/xwPF.sh /usr/local/bin/pf
-bash /usr/local/bin/xwPF.sh
+bash ./xwPF.sh install
 ```
 
 若 `/usr/local/bin/pf` 已存在，先核对它的指向，避免覆盖其他程序。
@@ -137,7 +135,7 @@ bash /usr/local/bin/xwPF.sh
 | `/etc/realm/rules/rule-*.conf` | 各条转发规则 |
 | `/etc/realm/config.json` | Realm 运行配置 |
 | `/etc/realm/health/health_status.conf` | 故障转移健康状态 |
-| `/etc/realm/` 下的 `xwFailover.sh`、`speedtest.sh`、`xw_realm_OCR.sh` | 按需下载的故障转移、测速及配置导入脚本 |
+| `/etc/realm/` 下的 `xwFailover.sh`、`speedtest.sh`、`xw_realm_OCR.sh` | 随包安装的故障转移、测速及配置导入脚本 |
 | `/etc/systemd/system/realm.service` 或 `/etc/init.d/realm` | systemd 或 OpenRC 的服务定义 |
 | `/etc/sysctl.d/90-enable-MPTCP.conf` | 启用 MPTCP 时生成的内核参数 |
 

@@ -8,108 +8,11 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 WHITE='\033[1;37m'
 NC='\033[0m'
-SCRIPT_VERSION="1.0.0"
 
 RULES_DIR="/etc/realm/rules"
 HEALTH_STATUS_FILE="/etc/realm/health/health_status.conf"
-HEALTH_DIR="/etc/realm/health"
-LOCK_FILE="/var/lock/realm-health-check.lock"
-
-check_root() {
-    if [[ $EUID -ne 0 ]]; then
-        echo -e "${RED}错误: 此脚本需要 root 权限运行。${NC}"
-        exit 1
-    fi
-}
-
-# 连通性检查
-check_connectivity() {
-    local target="$1"
-    local port="$2"
-    local timeout="${3:-3}"
-
-    if command -v nc >/dev/null 2>&1; then
-        nc -z -w "$timeout" "$target" "$port" >/dev/null 2>&1
-    else
-        return 1
-    fi
-    return $?
-}
-
-# 读取规则文件
-read_rule_file() {
-    local rule_file="$1"
-    if [ -f "$rule_file" ]; then
-        source "$rule_file"
-        return 0
-    fi
-    return 1
-}
-
-# 健康检查专用的读取规则文件函数
-read_rule_file_for_health_check() {
-    local rule_file="$1"
-    if [ ! -f "$rule_file" ]; then
-        return 1
-    fi
-
-    # 清空所有变量
-    unset RULE_ID RULE_NAME RULE_ROLE LISTEN_PORT LISTEN_IP THROUGH_IP REMOTE_HOST REMOTE_PORT
-    unset FORWARD_TARGET SECURITY_LEVEL
-    unset TLS_SERVER_NAME TLS_CERT_PATH TLS_KEY_PATH WS_PATH WS_HOST
-    unset ENABLED BALANCE_MODE FAILOVER_ENABLED HEALTH_CHECK_INTERVAL
-    unset FAILURE_THRESHOLD SUCCESS_THRESHOLD CONNECTION_TIMEOUT
-    unset TARGET_STATES WEIGHTS CREATED_TIME
-
-    source "$rule_file"
-    return 0
-}
-
-# 查找文件路径
-find_file_path() {
-    local filename="$1"
-    local cache_file="/tmp/realm_path_cache"
-    local cache_timeout=3600
-
-    # 常见位置直接检查
-    local common_paths=(
-        "/etc/realm/health/$filename"
-        "/etc/realm/$filename"
-        "/var/lib/realm/$filename"
-        "/opt/realm/$filename"
-        "/usr/local/realm/$filename"
-        "/tmp/$filename"
-    )
-
-    for path in "${common_paths[@]}"; do
-        if [ -f "$path" ]; then
-            echo "$path"
-            return 0
-        fi
-    done
-
-    # 缓存检查
-    if [ -f "$cache_file" ]; then
-        local cache_age=$(($(date +%s) - $(stat -c %Y "$cache_file" 2>/dev/null || echo 0)))
-        if [ "$cache_age" -lt "$cache_timeout" ]; then
-            local cached_path=$(grep "^$filename:" "$cache_file" 2>/dev/null | cut -d: -f2-)
-            if [ -n "$cached_path" ] && [ -f "$cached_path" ]; then
-                echo "$cached_path"
-                return 0
-            fi
-        fi
-    fi
-
-    # 全局搜索
-    local found_path=$(find /etc /var /opt /usr/local -name "$filename" -type f 2>/dev/null | head -1)
-    if [ -n "$found_path" ]; then
-        echo "$filename:$found_path" >> "$cache_file"
-        echo "$found_path"
-        return 0
-    fi
-
-    return 1
-}
+source /usr/local/bin/lib/core.sh || exit 1
+umask 077
 
 # 故障转移切换功能（按端口分组管理）
 toggle_failover_mode() {
@@ -172,7 +75,7 @@ toggle_failover_mode() {
                 local target_count=${#targets[@]}
 
                 # 只显示有多个目标服务器的规则组（故障转移的前提条件）
-                if [ $target_count -gt 1 ]; then
+                if [ "$target_count" -gt 1 ]; then
                     if [ "$has_balance_rules" = false ]; then
                         has_balance_rules=true
                         echo -e "${BLUE}可配置故障转移的规则组:${NC}"
@@ -206,14 +109,14 @@ toggle_failover_mode() {
             echo -e "${BLUE}  2. 已启用负载均衡模式（轮询或IP哈希）${NC}"
             echo -e "${BLUE}  3. 有多个目标服务器${NC}"
             echo ""
-            read -p "按回车键返回..."
+            read -r -p "按回车键返回..."
             return
         fi
 
         echo ""
         echo -e "${WHITE}注意: 故障转移功能会自动检测节点健康状态并动态调整负载均衡${NC}"
         echo ""
-        read -p "请输入规则编号 [1-${#rule_ports[@]}] (或按回车返回): " choice
+        read -r -p "请输入规则编号 [1-${#rule_ports[@]}] (或按回车返回): " choice
 
         if [ -z "$choice" ]; then
             return
@@ -221,13 +124,12 @@ toggle_failover_mode() {
 
         if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt ${#rule_ports[@]} ]; then
             echo -e "${RED}无效的选择，请输入 1-${#rule_ports[@]} 之间的数字${NC}"
-            read -p "按回车键继续..."
+            read -r -p "按回车键继续..."
             continue
         fi
 
         local selected_index=$((choice - 1))
         local selected_port="${rule_ports[$selected_index]}"
-        local rule_name="${rule_names[$selected_index]}"
 
         # 切换故障转移状态
         local current_status="${port_failover_status[$selected_port]}"
@@ -250,11 +152,7 @@ toggle_failover_mode() {
             if [ -f "$rule_file" ]; then
                 if read_rule_file "$rule_file" && [ "$RULE_ROLE" = "1" ] && [ "$LISTEN_PORT" = "$selected_port" ]; then
                     # 更新故障转移状态
-                    if grep -q "^FAILOVER_ENABLED=" "$rule_file"; then
-                        sed -i "s/^FAILOVER_ENABLED=.*/FAILOVER_ENABLED=\"$new_status\"/" "$rule_file"
-                    else
-                        echo "FAILOVER_ENABLED=\"$new_status\"" >> "$rule_file"
-                    fi
+                    edit_rule "$rule_file" FAILOVER_ENABLED "$new_status" || return 1
                     updated_count=$((updated_count + 1))
                 fi
             fi
@@ -298,7 +196,7 @@ toggle_failover_mode() {
 
         echo -e "${GREEN}✓ 故障转移设置已生效${NC}"
         echo ""
-        read -p "按回车键继续..."
+        read -r -p "按回车键继续..."
         # 重新显示菜单以显示更新的状态
     done
 }
@@ -311,30 +209,22 @@ start_health_check_service() {
     local health_service="/etc/systemd/system/realm-health-check.service"
 
     # 创建健康检查目录
-    mkdir -p "$health_dir"
+    install -d -m 700 "$health_dir" || return 1
 
     # 创建健康检查脚本
-    cat > "$health_script" << 'EOF'
+    local tmp
+    tmp=$(mktemp "$health_dir/.check.XXXXXXXX") || return 1
+    cat > "$tmp" << 'EOF' || return 1
 #!/bin/bash
 
 # 健康检查脚本
 HEALTH_DIR="/etc/realm/health"
 RULES_DIR="/etc/realm/rules"
-LOCK_FILE="/var/lock/realm-health-check.lock"
-
-# 查找健康状态文件
-HEALTH_STATUS_FILE=""
-for path in "/etc/realm/health/health_status.conf" "/etc/realm/health_status.conf" "/var/lib/realm/health_status.conf"; do
-    if [ -f "$path" ]; then
-        HEALTH_STATUS_FILE="$path"
-        break
-    fi
-done
-
-# 如果找不到，使用默认路径
-if [ -z "$HEALTH_STATUS_FILE" ]; then
-    HEALTH_STATUS_FILE="$HEALTH_DIR/health_status.conf"
-fi
+source /usr/local/bin/lib/core.sh || exit 1
+umask 077
+install -d -m 700 -o root -g root /run/realm || exit 1
+LOCK_FILE="/run/realm/health-check.lock"
+HEALTH_STATUS_FILE="$HEALTH_DIR/health_status.conf"
 
 # 内置清理：清理状态文件（>5MB按行截断保留2000行）
 if [ -f "$HEALTH_STATUS_FILE" ]; then
@@ -358,40 +248,6 @@ if ! flock -n 200; then
     exit 0
 fi
 
-# 健康检查函数（统一使用check_connectivity）
-check_connectivity() {
-    local target="$1"
-    local port="$2"
-    local timeout="${3:-3}"
-
-    if command -v nc >/dev/null 2>&1; then
-        nc -z -w "$timeout" "$target" "$port" >/dev/null 2>&1
-    else
-        return 1
-    fi
-    return $?
-}
-
-# 健康检查脚本专用的读取规则文件函数
-read_rule_file_for_health_check() {
-    local rule_file="$1"
-    if [ ! -f "$rule_file" ]; then
-        return 1
-    fi
-
-    # 清空所有变量
-    unset RULE_ID RULE_NAME RULE_ROLE LISTEN_PORT LISTEN_IP THROUGH_IP REMOTE_HOST REMOTE_PORT
-    unset FORWARD_TARGET SECURITY_LEVEL
-    unset TLS_SERVER_NAME TLS_CERT_PATH TLS_KEY_PATH WS_PATH WS_HOST
-    unset ENABLED BALANCE_MODE FAILOVER_ENABLED HEALTH_CHECK_INTERVAL
-    unset FAILURE_THRESHOLD SUCCESS_THRESHOLD CONNECTION_TIMEOUT
-    unset TARGET_STATES WEIGHTS CREATED_TIME
-
-    source "$rule_file"
-    return 0
-}
-
-
 # 初始化健康状态文件
 if [ ! -f "$HEALTH_STATUS_FILE" ]; then
     echo "# Realm健康状态文件" > "$HEALTH_STATUS_FILE"
@@ -407,7 +263,7 @@ for rule_file in "${RULES_DIR}"/rule-*.conf; do
         continue
     fi
 
-    if ! read_rule_file_for_health_check "$rule_file"; then
+    if ! read_rule_file "$rule_file"; then
         continue
     fi
 
@@ -438,6 +294,8 @@ for rule_file in "${RULES_DIR}"/rule-*.conf; do
             failure_start_time=0
         fi
 
+        [[ $fail_count =~ ^[0-9]{1,10}$ && $success_count =~ ^[0-9]{1,10}$ &&
+           $failure_start_time =~ ^[0-9]{1,12}$ ]] || continue
         # 执行健康检查
         if check_connectivity "$target" "$REMOTE_PORT" "${CONNECTION_TIMEOUT:-3}"; then
             # 检查成功
@@ -489,8 +347,9 @@ fi
 echo "$(date '+%Y-%m-%d %H:%M:%S') [INFO] 健康检查完成"
 EOF
 
-    chmod +x "$health_script"
+    chmod 700 "$tmp" && mv -f "$tmp" "$health_script" || return 1
 
+    [[ $1 != refresh ]] || return 0
     # 创建systemd服务文件
     cat > "$health_service" << EOF
 [Unit]
@@ -557,7 +416,7 @@ show_health_status() {
     echo ""
 
     # 动态查找健康状态文件
-    local health_status_file=$(find_file_path "health_status.conf")
+    local health_status_file="$HEALTH_STATUS_FILE"
 
     if [ ! -f "$health_status_file" ]; then
         echo -e "${YELLOW}健康状态文件不存在${NC}"
@@ -575,10 +434,8 @@ show_health_status() {
         [[ -z "$line" ]] && continue
 
         has_data=true
-        IFS='|' read -r rule_target _ status fail_count success_count last_check failure_start_time <<< "$line"
-
-        local rule_id=$(echo "$rule_target" | cut -d'|' -f1)
-        local target=$(echo "$rule_target" | cut -d'|' -f2)
+        local rule_id target
+        IFS='|' read -r rule_id target status fail_count success_count last_check _ <<< "$line"
 
         # 格式化时间
         local last_check_time="未知"
@@ -639,6 +496,7 @@ main() {
         "status")
             show_health_status
             ;;
+        "refresh") start_health_check_service refresh ;;
         "start")
             start_health_check_service
             ;;

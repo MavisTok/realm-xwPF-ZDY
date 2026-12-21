@@ -24,7 +24,7 @@ tg_credentials() {
 }
 
 tg_configure_control() {
-    local tg_token tg_host admin choice response offset tmp
+    local tg_token tg_host admin choice response offset
     admin=$(jq -r '.notifications.telegram.control.admin_id // "未开启"' "$CONFIG_FILE") || return 1
     echo "Telegram 双向管理 | 私聊管理员: $admin"
     echo '1. 授权/更换管理员并开启  2. 关闭  0. 返回'
@@ -59,11 +59,7 @@ tg_configure_control() {
         }
         update_config --arg id "$admin" --argjson offset "$offset" --argjson now "$(date +%s)" '
             .notifications.telegram.control = {enabled:true, admin_id:$id, offset:$offset, since:$now}' || return 1
-        tmp=$(mktemp) || return 1
-        crontab -l > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
-        printf '* * * * * %q --telegram-poll >/dev/null 2>&1  # 端口流量狗Telegram管理\n' "$CRON_SCRIPT" >> "$tmp"
-        crontab "$tmp" || { rm -f "$tmp"; return 1; }
-        rm -f "$tmp"
+        sync_dog_cron || return 1
         echo '已开启。下一分钟起可私聊机器人发送 /start 打开管理面板。'
     ) 8>"$CONFIG_DIR/.telegram.lock" || { disable_telegram_control; return 1; }
 }
@@ -196,7 +192,6 @@ tg_change_port() {
             if jq -e --arg k "$port" '.ports[$k].bandwidth_limit.enabled' "$CONFIG_FILE" >/dev/null; then
                 remove_tc_limit "$port" || return 1
             fi
-            remove_port_auto_reset_cron "$port" || return 1
             delete_port_config "$port" || return 1
             save_traffic_data
             ;;
@@ -259,12 +254,15 @@ tg_command() {
         get_nft_table_dump || return 1
     fi
     # 与开机恢复和定时规则检查互斥，避免新建过程中触发全表恢复。
-    if ! (flock -w 15 9 && tg_change_port "$cmd" "$port" "$value") 9>"$CONFIG_DIR/.restore.lock" >/dev/null; then
+    if ! (flock -w 15 9 && defer_cron=1 tg_change_port "$cmd" "$port" "$value") 9>"$CONFIG_DIR/.restore.lock" >/dev/null; then
         log_notification "Telegram 管理失败 $cmd $port"
         echo "操作失败：$cmd $port。请检查端口重叠、配置及系统规则，部分更改可能已生效。"
         return
     fi
     NFT_TABLE_CACHE=''
+    if [[ $cmd == /delete || $cmd == /quota ]]; then
+        sync_dog_cron || { echo '端口已更新，定时任务同步失败，请检查 crontab。'; return 1; }
+    fi
     log_notification "Telegram 管理完成 $cmd $port"
     if [ "$cmd" = /delete ]; then echo "已删除监控 $port。"; else echo "已完成 $cmd"; tg_detail "$port"; fi
 }

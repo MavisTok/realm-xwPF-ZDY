@@ -1,62 +1,22 @@
 
-# 子脚本按需更新：比对远端 SCRIPT_VERSION，本地已是最新则跳过下载。
-# 取不到远端版本(网络不通)时沿用本地文件，不阻断功能
-_update_sub_script() {
-    local script_url="$1"
-    local target_path="$2"
-    local display_name="$3"
-
-    mkdir -p "$(dirname "$target_path")"
-
-    # 本地缺文件时直接下载，不做版本比对
-    if [ ! -f "$target_path" ]; then
-        echo -e "${GREEN}正在下载${display_name}...${NC}"
-        if download_from_sources "$script_url" "$target_path"; then
-            chmod +x "$target_path"
-            return 0
-        else
-            echo -e "${RED}请检查网络连接${NC}"
-            return 1
-        fi
-    fi
-
-    local remote_ver=$(curl -sL --connect-timeout $SHORT_CONNECT_TIMEOUT --max-time $SHORT_MAX_TIMEOUT \
-        "$script_url" 2>/dev/null | \
-        grep -E '^SCRIPT_VERSION=' | head -1 | cut -d'"' -f2)
-    local local_ver=$(grep -E '^SCRIPT_VERSION=' "$target_path" 2>/dev/null | head -1 | cut -d'"' -f2)
-
-    if [ -n "$remote_ver" ] && [ "$remote_ver" != "$local_ver" ]; then
-        echo -e "${GREEN}发现${display_name}新版本: ${local_ver:-无} → ${remote_ver}，正在更新...${NC}"
-        if download_from_sources "$script_url" "$target_path"; then
-            chmod +x "$target_path"
-        else
-            echo -e "${RED}更新失败，使用现有版本${NC}"
-        fi
-    fi
-    return 0
-}
-
-# 按需更新OCR脚本
-download_realm_ocr_script() {
-    local script_url="https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/xw_realm_OCR.sh"
-    local target_path="/etc/realm/xw_realm_OCR.sh"
-
-    _update_sub_script "$script_url" "$target_path" "realm配置识别脚本"
-}
+# All helpers come from the same verified release.
+download_realm_ocr_script() { [[ -x /etc/realm/xw_realm_OCR.sh ]]; }
+download_failover_script() { [[ -x /etc/realm/xwFailover.sh ]]; }
+download_speedtest_script() { [[ -x /etc/realm/speedtest.sh ]]; }
 
 import_realm_config() {
     local ocr_script="/etc/realm/xw_realm_OCR.sh"
 
     if ! download_realm_ocr_script; then
-        echo -e "${RED}无法下载配置识别脚本，功能暂时不可用${NC}"
-        read -p "按回车键返回..."
+        echo -e "${RED}缺少配置识别脚本，功能暂时不可用${NC}"
+        read -r -p "按回车键返回..."
         return 1
     fi
 
     bash "$ocr_script" "$RULES_DIR"
 
     echo ""
-    read -p "按回车键返回..."
+    read -r -p "按回车键返回..."
 }
 
 rules_management_menu() {
@@ -82,7 +42,8 @@ rules_management_menu() {
         fi
 
         # 服务状态：无规则且停止时提示先添加规则
-        local status=$(svc_status_text)
+        local status
+        status=$(svc_status_text)
         local total_count=$((enabled_count + disabled_count))
         if [ "$status" = "active" ]; then
             echo -e "服务状态: ${GREEN}●${NC} 运行中"
@@ -107,8 +68,10 @@ rules_management_menu() {
                                 has_relay_rules=true
                             fi
                             relay_count=$((relay_count + 1))
-                            local security_display=$(get_security_display "$SECURITY_LEVEL" "$WS_PATH" "$WS_HOST")
-                            local display_target=$(smart_display_target "$REMOTE_HOST")
+                            local security_display
+                            security_display=$(get_security_display "$SECURITY_LEVEL" "$WS_PATH" "$WS_HOST")
+                            local display_target
+                            display_target=$(smart_display_target "$REMOTE_HOST")
                             local rule_display_name="$RULE_NAME"
                             local display_ip="${NAT_LISTEN_IP:-::}"
                             local through_display="${THROUGH_IP:-::}"
@@ -136,11 +99,13 @@ rules_management_menu() {
                                 has_exit_rules=true
                             fi
                             exit_count=$((exit_count + 1))
-                            local security_display=$(get_security_display "$SECURITY_LEVEL" "$WS_PATH" "$WS_HOST")
+                            local security_display
+                            security_display=$(get_security_display "$SECURITY_LEVEL" "$WS_PATH" "$WS_HOST")
                             # 服务端服务器使用FORWARD_TARGET而不是REMOTE_HOST
                             local target_host="${FORWARD_TARGET%:*}"
                             local target_port="${FORWARD_TARGET##*:}"
-                            local display_target=$(smart_display_target "$target_host")
+                            local display_target
+                            display_target=$(smart_display_target "$target_host")
                             local rule_display_name="$RULE_NAME"
                             local display_ip="::"
                             echo -e "  • ${GREEN}$rule_display_name${NC}: ${LISTEN_IP:-$display_ip}:$LISTEN_PORT → $display_target:$target_port"
@@ -163,10 +128,12 @@ rules_management_menu() {
                             if [ "$RULE_ROLE" = "2" ]; then
                                 local target_host="${FORWARD_TARGET%:*}"
                                 local target_port="${FORWARD_TARGET##*:}"
-                                local display_target=$(smart_display_target "$target_host")
+                                local display_target
+                                display_target=$(smart_display_target "$target_host")
                                 echo -e "  • ${GRAY}$RULE_NAME${NC}: $LISTEN_PORT → $display_target:$target_port (已禁用)"
                             else
-                                local display_target=$(smart_display_target "$REMOTE_HOST")
+                                local display_target
+                                display_target=$(smart_display_target "$REMOTE_HOST")
                                 local through_display="${THROUGH_IP:-::}"
                                 echo -e "  • ${GRAY}$RULE_NAME${NC}: $LISTEN_PORT → $through_display → $display_target:$REMOTE_PORT (已禁用)"
                             fi
@@ -191,7 +158,7 @@ rules_management_menu() {
         echo -e "${GREEN}0.${NC} 返回主菜单"
         echo ""
 
-        read -p "请输入选择 [0-8]: " choice
+        read -r -p "请输入选择 [0-8]: " choice
         echo ""
 
         case $choice in
@@ -206,7 +173,7 @@ rules_management_menu() {
                     echo -e "${GREEN}3.${NC} 识别realm配置文件并导入"
                     echo -e "${GREEN}0.${NC} 返回上级菜单"
                     echo ""
-                    read -p "请输入选择 [0-3]: " sub_choice
+                    read -r -p "请输入选择 [0-3]: " sub_choice
                     echo ""
 
                     case $sub_choice in
@@ -224,7 +191,7 @@ rules_management_menu() {
                             ;;
                         *)
                             echo -e "${RED}无效选择，请重新输入${NC}"
-                            read -p "按回车键继续..."
+                            read -r -p "按回车键继续..."
                             ;;
                     esac
                 done
@@ -235,7 +202,7 @@ rules_management_menu() {
                     echo -e "${YELLOW}正在重启服务以应用新配置...${NC}"
                     service_restart
                 fi
-                read -p "按回车键继续..."
+                read -r -p "按回车键继续..."
                 ;;
             3)
                 edit_rule_interactive
@@ -245,7 +212,7 @@ rules_management_menu() {
                 echo ""
                 if list_rules_with_info "management"; then
                     echo ""
-                    read -p "请输入要删除的规则ID(多ID使用逗号,分隔): " rule_input
+                    read -r -p "请输入要删除的规则ID(多ID使用逗号,分隔): " rule_input
 
                     if [ -z "$rule_input" ]; then
                         echo -e "${RED}错误: 请输入规则ID${NC}"
@@ -266,14 +233,14 @@ rules_management_menu() {
                         fi
                     fi
                 fi
-                read -p "按回车键继续..."
+                read -r -p "按回车键继续..."
                 ;;
             5)
                 echo -e "${YELLOW}=== 启用/禁用中转规则 ===${NC}"
                 echo ""
                 if list_rules_with_info "management"; then
                     echo ""
-                    read -p "请输入要切换状态的规则ID: " rule_id
+                    read -r -p "请输入要切换状态的规则ID: " rule_id
                     if [[ "$rule_id" =~ ^[0-9]+$ ]]; then
                         toggle_rule "$rule_id"
                         if [ $? -eq 0 ]; then
@@ -284,7 +251,7 @@ rules_management_menu() {
                         echo -e "${RED}无效的规则ID${NC}"
                     fi
                 fi
-                read -p "按回车键继续..."
+                read -r -p "按回车键继续..."
                 ;;
             6)
                 load_balance_management_menu
@@ -300,7 +267,7 @@ rules_management_menu() {
                 ;;
             *)
                 echo -e "${RED}无效选择，请输入 0-8${NC}"
-                read -p "按回车键继续..."
+                read -r -p "按回车键继续..."
                 ;;
         esac
     done
@@ -313,7 +280,7 @@ uninstall_realm() {
 
     # 第一阶段：Realm 服务和配置
     echo -e "${YELLOW}=== 第一阶段：Realm 相关全部服务和配置文件 ===${NC}"
-    read -p "确认删除 Realm 服务和配置？(y/n): " confirm_realm
+    read -r -p "确认删除 Realm 服务和配置？(y/n): " confirm_realm
     if [[ "$confirm_realm" =~ ^[Yy]$ ]]; then
         uninstall_realm_stage_one
         echo -e "${GREEN}✓ 第一阶段完成${NC}"
@@ -325,7 +292,7 @@ uninstall_realm() {
     echo ""
     # 第二阶段：脚本文件
     echo -e "${YELLOW}=== 第二阶段：xwPF 脚本相关全部文件 ===${NC}"
-    read -p "确认删除脚本文件？(y/n): " confirm_script
+    read -r -p "确认删除脚本文件？(y/n): " confirm_script
     if [[ "$confirm_script" =~ ^[Yy]$ ]]; then
         uninstall_script_files
         echo -e "${GREEN}🗑️  完全卸载完成${NC}"
@@ -348,7 +315,7 @@ uninstall_realm_stage_one() {
     # 清理文件
     cleanup_files_by_paths "$REALM_PATH" "$CONFIG_DIR" "$SYSTEMD_PATH" "/etc/realm"
     [ -f "/etc/init.d/realm" ] && rm -f "/etc/init.d/realm"
-    cleanup_files_by_pattern "realm" "/var/log /tmp /var/tmp"
+    rm -f /run/realm/health-check.lock
 
     # 清理系统配置
     [ -f "/etc/sysctl.d/90-enable-MPTCP.conf" ] && rm -f "/etc/sysctl.d/90-enable-MPTCP.conf"
@@ -360,7 +327,7 @@ uninstall_realm_stage_one() {
 uninstall_script_files() {
     # 清理主脚本和模块目录
     rm -f "$INSTALL_DIR/xwPF.sh"
-    [ -d "$LIB_DIR" ] && rm -rf "$LIB_DIR"
+    rm -f -- "$LIB_DIR"/{core,rules,server,realm,ui}.sh "$LIB_DIR/safe_config.py"
 
     # 清理 pf 快捷命令（symlink 或 wrapper）
     local exec_dirs=("/usr/local/bin" "/usr/bin" "/bin" "/opt/bin" "/root/bin")
@@ -411,13 +378,15 @@ smart_display_target() {
 
             if [[ "$addr" == "127.0.0.1" ]] || [[ "$addr" == "localhost" ]]; then
                 # IPv4本地地址时显示IPv4公网IP
-                local public_ipv4=$(get_public_ip ipv4)
+                local public_ipv4
+                public_ipv4=$(get_public_ip ipv4)
                 if [ -n "$public_ipv4" ]; then
                     display_addr="$public_ipv4"
                 fi
             elif [[ "$addr" == "::1" ]]; then
                 # IPv6本地地址时显示IPv6公网IP
-                local public_ipv6=$(get_public_ip ipv6)
+                local public_ipv6
+                public_ipv6=$(get_public_ip ipv6)
                 if [ -n "$public_ipv6" ]; then
                     display_addr="$public_ipv6"
                 fi
@@ -429,7 +398,7 @@ smart_display_target() {
         # 重新组合地址
         local result=""
         for i in "${!display_addresses[@]}"; do
-            if [ $i -gt 0 ]; then
+            if [ "$i" -gt 0 ]; then
                 result="$result,"
             fi
             result="$result${display_addresses[i]}"
@@ -439,7 +408,8 @@ smart_display_target() {
         # 单地址处理
         if [[ "$target" == "127.0.0.1" ]] || [[ "$target" == "localhost" ]]; then
             # IPv4本地地址时显示IPv4公网IP
-            local public_ipv4=$(get_public_ip ipv4)
+            local public_ipv4
+            public_ipv4=$(get_public_ip ipv4)
             if [ -n "$public_ipv4" ]; then
                 echo "$public_ipv4"
             else
@@ -447,7 +417,8 @@ smart_display_target() {
             fi
         elif [[ "$target" == "::1" ]]; then
             # IPv6本地地址时显示IPv6公网IP
-            local public_ipv6=$(get_public_ip ipv6)
+            local public_ipv6
+            public_ipv6=$(get_public_ip ipv6)
             if [ -n "$public_ipv6" ]; then
                 echo "$public_ipv6"
             else
@@ -467,7 +438,7 @@ show_brief_status() {
     # 检查 realm 二进制文件是否存在
     if [ ! -f "${REALM_PATH}" ] || [ ! -x "${REALM_PATH}" ]; then
         echo -e " Realm状态：${RED} 未安装 ${NC}"
-        echo -e "${YELLOW}请选择 1. 安装(更新)程序,脚本 ${NC}"
+        echo -e "${YELLOW}请选择 1. 安装或更新固定版本 Realm ${NC}"
         return
     fi
 
@@ -498,7 +469,8 @@ show_brief_status() {
     fi
 
     # 服务状态：无规则且停止时提示先添加规则
-    local status=$(svc_status_text)
+    local status
+    status=$(svc_status_text)
     local total_count=$((enabled_count + disabled_count))
     if [ "$status" = "active" ]; then
         echo -e "服务状态: ${GREEN}●${NC} 运行中"
@@ -527,8 +499,10 @@ show_brief_status() {
                         fi
                         relay_count=$((relay_count + 1))
                         # 显示详细的转发配置信息
-                        local security_display=$(get_security_display "$SECURITY_LEVEL" "$WS_PATH" "$WS_HOST")
-                        local display_target=$(smart_display_target "$REMOTE_HOST")
+                        local security_display
+                        security_display=$(get_security_display "$SECURITY_LEVEL" "$WS_PATH" "$WS_HOST")
+                        local display_target
+                        display_target=$(smart_display_target "$REMOTE_HOST")
                         local rule_display_name="$RULE_NAME"
                         local display_ip="${NAT_LISTEN_IP:-::}"
                         local through_display="${THROUGH_IP:-::}"
@@ -559,11 +533,13 @@ show_brief_status() {
                         fi
                         exit_count=$((exit_count + 1))
                         # 显示详细的转发配置信息
-                        local security_display=$(get_security_display "$SECURITY_LEVEL" "$WS_PATH" "$WS_HOST")
+                        local security_display
+                        security_display=$(get_security_display "$SECURITY_LEVEL" "$WS_PATH" "$WS_HOST")
                         # 服务端服务器使用FORWARD_TARGET而不是REMOTE_HOST
                         local target_host="${FORWARD_TARGET%:*}"
                         local target_port="${FORWARD_TARGET##*:}"
-                        local display_target=$(smart_display_target "$target_host")
+                        local display_target
+                        display_target=$(smart_display_target "$target_host")
                         local rule_display_name="$RULE_NAME"
                         local display_ip="::"
                         echo -e "  • ${GREEN}$rule_display_name${NC}: ${LISTEN_IP:-$display_ip}:$LISTEN_PORT → $display_target:$target_port"
@@ -590,11 +566,13 @@ show_brief_status() {
                             # 服务端服务器使用FORWARD_TARGET
                             local target_host="${FORWARD_TARGET%:*}"
                             local target_port="${FORWARD_TARGET##*:}"
-                            local display_target=$(smart_display_target "$target_host")
+                            local display_target
+                            display_target=$(smart_display_target "$target_host")
                             echo -e "  • ${WHITE}$RULE_NAME${NC}: $LISTEN_PORT → $display_target:$target_port (已禁用)"
                         else
                             # 中转服务器使用REMOTE_HOST
-                            local display_target=$(smart_display_target "$REMOTE_HOST")
+                            local display_target
+                            display_target=$(smart_display_target "$REMOTE_HOST")
                             local through_display="${THROUGH_IP:-::}"
                             echo -e "  • ${WHITE}$RULE_NAME${NC}: $LISTEN_PORT → $through_display → $display_target:$REMOTE_PORT (已禁用)"
                         fi
@@ -649,28 +627,13 @@ get_gmt8_time() {
     TZ='GMT-8' date "$@"
 }
 
-# 按需更新故障转移管理脚本：比对远端版本，本地已是最新则跳过下载
-download_failover_script() {
-    local script_url="https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/xwFailover.sh"
-    local target_path="/etc/realm/xwFailover.sh"
-
-    _update_sub_script "$script_url" "$target_path" "故障转移脚本"
-}
-
-# 按需更新中转网络链路测试脚本：比对远端版本，本地已是最新则跳过下载
-download_speedtest_script() {
-    local script_url="https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/speedtest.sh"
-    local target_path="/etc/realm/speedtest.sh"
-
-    _update_sub_script "$script_url" "$target_path" "测速脚本"
-}
 # 中转网络链路测试菜单
 speedtest_menu() {
     local speedtest_script="/etc/realm/speedtest.sh"
 
     if ! download_speedtest_script; then
-        echo -e "${RED}无法下载测速脚本，功能暂时不可用${NC}"
-        read -p "按回车键返回主菜单..."
+        echo -e "${RED}缺少测速脚本，功能暂时不可用${NC}"
+        read -r -p "按回车键返回主菜单..."
         return 1
     fi
 
@@ -679,7 +642,7 @@ speedtest_menu() {
     bash "$speedtest_script"
 
     echo ""
-    read -p "按回车键返回主菜单..."
+    read -r -p "按回车键返回主菜单..."
 }
 
 # 故障转移管理菜单
@@ -687,8 +650,8 @@ failover_management_menu() {
     local failover_script="/etc/realm/xwFailover.sh"
 
     if ! download_failover_script; then
-        echo -e "${RED}无法下载故障转移脚本，功能暂时不可用${NC}"
-        read -p "按回车键返回主菜单..."
+        echo -e "${RED}缺少故障转移脚本，功能暂时不可用${NC}"
+        read -r -p "按回车键返回主菜单..."
         return 1
     fi
 
@@ -698,15 +661,9 @@ failover_management_menu() {
 
 # 端口流量狗
 port_traffic_dog_menu() {
-    local installer
-    if [[ ! -x /opt/port-traffic-dog/current/port-traffic-dog.sh || ! -x /usr/local/bin/dog ]]; then
-        installer=$(mktemp) || return 1
-        if ! download_from_sources "$REPO_RAW_URL/install.sh" "$installer" || ! bash "$installer"; then
-            rm -f "$installer"
-            echo "端口流量狗安装未全部完成，请检查上方提示。"
-            return 1
-        fi
-        rm -f "$installer"
+    if [[ ! -x /usr/local/bin/dog ]]; then
+        echo "请先使用校验过的流量狗发布包运行 bash install.sh --local"
+        return 1
     fi
     /usr/local/bin/dog
 }
@@ -722,7 +679,7 @@ show_menu() {
         show_brief_status
 
         echo "请选择操作:"
-        echo -e "${GREEN}1.${NC} 安装(更新)程序,脚本"
+        echo -e "${GREEN}1.${NC} 安装或更新固定版本 Realm"
         echo -e "${BLUE}2.${NC} 转发配置管理"
         echo -e "${GREEN}3.${NC} 重启服务"
         echo -e "${GREEN}4.${NC} 停止服务"
@@ -733,7 +690,7 @@ show_menu() {
         echo -e "${YELLOW}0.${NC} 退出"
         echo ""
 
-        read -p "请输入选择 [0-8]: " choice
+        read -r -p "请输入选择 [0-8]: " choice
         echo ""
 
         case $choice in
@@ -748,12 +705,12 @@ show_menu() {
             3)
                 check_dependencies
                 service_restart
-                read -p "按回车键继续..."
+                read -r -p "按回车键继续..."
                 ;;
             4)
                 check_dependencies
                 service_stop
-                read -p "按回车键继续..."
+                read -r -p "按回车键继续..."
                 ;;
             5)
                 check_dependencies
@@ -771,7 +728,7 @@ show_menu() {
             8)
                 check_dependencies
                 uninstall_realm
-                read -p "按回车键继续..."
+                read -r -p "按回车键继续..."
                 ;;
             0)
                 echo -e "${BLUE}感谢使用xwPF 网络转发管理脚本！${NC}"
@@ -779,48 +736,27 @@ show_menu() {
                 ;;
             *)
                 echo -e "${RED}无效选择，请输入 0-8${NC}"
-                read -p "按回车键继续..."
+                read -r -p "按回车键继续..."
                 ;;
         esac
     done
 }
 
-# 内置清理机制
-cleanup_temp_files() {
-    # 清理缓存文件（>10MB截断保留5MB）
-    local cache_file="/tmp/realm_path_cache"
-    if [ -f "$cache_file" ]; then
-        local size=$(stat -c%s "$cache_file" 2>/dev/null || stat -f%z "$cache_file" 2>/dev/null || echo 0)
-        if [ "$size" -gt 10485760 ]; then
-            tail -c 5242880 "$cache_file" > "$cache_file.tmp" && mv "$cache_file.tmp" "$cache_file" 2>/dev/null
-        fi
-    fi
-
-    # 清理过期标记文件（>5分钟）
-    find /tmp -name "realm_config_update_needed" -mmin +5 -delete 2>/dev/null
-
-    # 清理realm临时文件（>60分钟）
-    find /tmp -name "*realm*" -type f -mmin +60 ! -path "*/realm/config*" ! -path "*/realm/rules*" -delete 2>/dev/null
-}
-
-# ---- 主逻辑 ----
 main() {
-    cleanup_temp_files
-
+    check_root
+    umask 077
     detect_system
 
     # 检查特殊参数
     if [ "$1" = "--generate-config-only" ]; then
         # 只生成配置文件，不显示菜单
         generate_realm_config
-        exit 0
+        exit $?
     elif [ "$1" = "--restart-service" ]; then
         # 重启服务接口（供外部调用）
         service_restart
         exit $?
     fi
-
-    check_root
 
     show_menu
 }

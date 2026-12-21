@@ -3,10 +3,11 @@
 set -euo pipefail
 umask 077
 
-readonly SCRIPT_VERSION="1.9.0"
+readonly SCRIPT_VERSION="1.9.1"
 readonly SCRIPT_NAME="端口流量狗"
-readonly SCRIPT_PATH="$(realpath "$0")"
-readonly TELEGRAM_CONTROL="$(dirname "$SCRIPT_PATH")/notifications/telegram-control.sh"
+SCRIPT_PATH="$(realpath "$0")"
+readonly SCRIPT_PATH
+readonly TELEGRAM_CONTROL="${SCRIPT_PATH%/*}/notifications/telegram-control.sh"
 readonly CONFIG_DIR="/etc/port-traffic-dog"
 readonly CONFIG_FILE="$CONFIG_DIR/config.json"
 readonly LOG_FILE="$CONFIG_DIR/logs/traffic.log"
@@ -21,12 +22,6 @@ readonly BLUE='\033[0;34m'
 readonly GREEN='\033[0;32m'
 readonly NC='\033[0m'
 readonly SHORTCUT_COMMAND="dog"
-# 计划任务始终跟随安装器的活动版本，正在运行的进程仍使用启动时的模块。
-if [[ $SCRIPT_PATH == /opt/port-traffic-dog/releases/*/port-traffic-dog.sh ]]; then
-    readonly CRON_SCRIPT=/usr/local/bin/dog
-else
-    readonly CRON_SCRIPT="$SCRIPT_PATH"
-fi
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 check_root() {
@@ -99,28 +94,22 @@ ensure_vps_port_config() {
     fi
 }
 
-remove_expiry_check_cron() {
-    local temp_cron=$(mktemp)
-    crontab -l 2>/dev/null | grep -v "# 端口流量狗截止日期检查" > "$temp_cron" || true
-    crontab "$temp_cron" 2>/dev/null || true
-    rm -f "$temp_cron"
-}
-
-remove_vps_collect_cron() {
-    local temp_cron=$(mktemp)
-    crontab -l 2>/dev/null | grep -v "# 端口流量狗整机流量采集" > "$temp_cron" || true
-    crontab "$temp_cron"
-    rm -f "$temp_cron"
+sync_dog_cron() {
+    # Telegram holds .restore.lock during a port transaction. Sync after it releases the lock.
+    [[ ${defer_cron:-0} != 1 ]] || return 0
+    python3 -I -B "${SCRIPT_PATH%/*}/notifications/maintenance.py" install-cron
 }
 
 init_nftables() {
-    local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
-    local family=$(jq -r '.nftables.family' "$CONFIG_FILE")
+    local table_name
+    table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
+    local family
+    family=$(jq -r '.nftables.family' "$CONFIG_FILE")
 
     NFT_TABLE_CACHE=""
     # 表与链已就绪时直接返回，避免无谓触发 nft add
     local existing
-    existing=$(nft list table $family $table_name 2>/dev/null || true)
+    existing=$(nft list table "$family" "$table_name" 2>/dev/null || true)
     if [ -n "$existing" ] \
         && grep -q "^[[:space:]]*chain input {" <<< "$existing" \
         && grep -q "^[[:space:]]*chain output {" <<< "$existing" \
@@ -129,10 +118,10 @@ init_nftables() {
         return 0
     fi
 
-    nft add table $family $table_name 2>/dev/null || true
-    nft add chain $family $table_name input { type filter hook input priority 0\; } 2>/dev/null || true
-    nft add chain $family $table_name output { type filter hook output priority 0\; } 2>/dev/null || true
-    nft add chain $family $table_name forward { type filter hook forward priority 0\; } 2>/dev/null || true
+    nft add table "$family" "$table_name" 2>/dev/null || true
+    nft add chain "$family" "$table_name" input '{' type filter hook input priority 0\; '}' 2>/dev/null || true
+    nft add chain "$family" "$table_name" output '{' type filter hook output priority 0\; '}' 2>/dev/null || true
+    nft add chain "$family" "$table_name" forward '{' type filter hook forward priority 0\; '}' 2>/dev/null || true
 }
 
 format_bytes() {
@@ -142,14 +131,17 @@ format_bytes() {
         bytes=0
     fi
 
-    if [ $bytes -ge 1073741824 ]; then
-        local gb=$(echo "scale=2; $bytes / 1073741824" | bc)
+    if [ "$bytes" -ge 1073741824 ]; then
+        local gb
+        gb=$(echo "scale=2; $bytes / 1073741824" | bc)
         echo "${gb}GB"
-    elif [ $bytes -ge 1048576 ]; then
-        local mb=$(echo "scale=2; $bytes / 1048576" | bc)
+    elif [ "$bytes" -ge 1048576 ]; then
+        local mb
+        mb=$(echo "scale=2; $bytes / 1048576" | bc)
         echo "${mb}MB"
-    elif [ $bytes -ge 1024 ]; then
-        local kb=$(echo "scale=2; $bytes / 1024" | bc)
+    elif [ "$bytes" -ge 1024 ]; then
+        local kb
+        kb=$(echo "scale=2; $bytes / 1024" | bc)
         echo "${kb}KB"
     else
         echo "${bytes}B"
@@ -189,7 +181,8 @@ get_port_display_name() {
 }
 
 show_port_list() {
-    local active_ports=($(get_active_ports))
+    local -a active_ports
+    mapfile -t active_ports < <(get_active_ports)
     if [ ${#active_ports[@]} -eq 0 ]; then
         echo "暂无监控端口"
         return 1
@@ -198,7 +191,8 @@ show_port_list() {
     echo "当前监控的端口:"
     for i in "${!active_ports[@]}"; do
         local port=${active_ports[$i]}
-        local status_label=$(get_port_status_label "$port")
+        local status_label
+        status_label=$(get_port_status_label "$port")
         echo "$((i+1)). $(get_port_display_name "$port") $status_label"
     done
     echo "0. 返回上级菜单"
@@ -228,7 +222,7 @@ read_user_choice() {
     local prompt="$2"
     local -n _ruc_choice=$3
 
-    read -p "$prompt" _ruc_choice
+    read -r -p "$prompt" _ruc_choice
     _ruc_choice=$(echo "$_ruc_choice" | tr -d ' ')
     if [ "$_ruc_choice" = "0" ]; then
         "$parent_menu"
@@ -239,28 +233,30 @@ read_user_choice() {
 
 parse_comma_separated_input() {
     local input="$1"
-    local -n result_array=$2
+    local -n parsed_comma=$2
 
-    IFS=',' read -ra result_array <<< "$input"
+    IFS=',' read -ra parsed_comma <<< "$input"
 
-    for i in "${!result_array[@]}"; do
-        result_array[$i]=$(echo "${result_array[$i]}" | tr -d ' ')
+    for i in "${!parsed_comma[@]}"; do
+        parsed_comma[$i]=$(echo "${parsed_comma[$i]}" | tr -d ' ')
     done
 }
 
 parse_port_range_input() {
     local input="$1"
-    local -n result_array=$2
+    local -n parsed_port=$2
 
     IFS=',' read -ra PARTS <<< "$input"
-    result_array=()
+    parsed_port=()
 
     for part in "${PARTS[@]}"; do
         part=$(echo "$part" | tr -d ' ')
 
         if is_port_range "$part"; then
-            local start_port=$(echo "$part" | cut -d'-' -f1)
-            local end_port=$(echo "$part" | cut -d'-' -f2)
+            local start_port
+            start_port=$(echo "$part" | cut -d'-' -f1)
+            local end_port
+            end_port=$(echo "$part" | cut -d'-' -f2)
 
             if [ "$start_port" -gt "$end_port" ]; then
                 echo -e "${RED}错误：端口段 $part 起始端口大于结束端口${NC}"
@@ -272,11 +268,11 @@ parse_port_range_input() {
                 return 1
             fi
 
-            result_array+=("$part")
+            parsed_port+=("$part")
 
         elif [[ "$part" =~ ^[0-9]+$ ]]; then
             if [ "$part" -ge 1 ] && [ "$part" -le 65535 ]; then
-                result_array+=("$part")
+                parsed_port+=("$part")
             else
                 echo -e "${RED}错误：端口号 $part 无效，必须是1-65535之间的数字${NC}"
                 return 1
@@ -304,18 +300,23 @@ expand_single_value_to_array() {
 }
 
 get_beijing_month_year() {
-    local current_day=$(TZ='Asia/Shanghai' date +%d | sed 's/^0//')
-    local current_month=$(TZ='Asia/Shanghai' date +%m | sed 's/^0//')
-    local current_year=$(TZ='Asia/Shanghai' date +%Y)
+    local current_day
+    current_day=$(TZ='Asia/Shanghai' date +%d | sed 's/^0//')
+    local current_month
+    current_month=$(TZ='Asia/Shanghai' date +%m | sed 's/^0//')
+    local current_year
+    current_year=$(TZ='Asia/Shanghai' date +%Y)
     echo "$current_day $current_month $current_year"
 }
 
 # 任何写操作后必须清空快照缓存；MISSING 标记表不存在
 get_nft_table_dump() {
     if [ -z "${NFT_TABLE_CACHE:-}" ]; then
-        local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
-        local family=$(jq -r '.nftables.family' "$CONFIG_FILE")
-        NFT_TABLE_CACHE=$(nft list table $family $table_name 2>/dev/null || true)
+        local table_name
+        table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
+        local family
+        family=$(jq -r '.nftables.family' "$CONFIG_FILE")
+        NFT_TABLE_CACHE=$(nft list table "$family" "$table_name" 2>/dev/null || true)
         [ -z "$NFT_TABLE_CACHE" ] && NFT_TABLE_CACHE="MISSING"
     fi
     [ "$NFT_TABLE_CACHE" != "MISSING" ]
@@ -328,14 +329,16 @@ nft_counter_exists() {
 
 get_nftables_counter_data() {
     local port=$1
-    local billing_mode=$(jq -r ".ports.\"$port\".billing_mode // \"double\"" "$CONFIG_FILE")
+    local billing_mode
+    billing_mode=$(jq -r --arg k "$port" '.ports[$k].billing_mode // "double"' "$CONFIG_FILE")
 
     local input_bytes=0
     local output_bytes=0
 
     if [ "$port" = "$VPS_PORT_ID" ]; then
         # 整机伪端口按计费口径预乘（双向乘2/单向乘1）
-        local vps_raw=($(get_vps_monthly_raw))
+        local -a vps_raw
+        read -ra vps_raw <<< "$(get_vps_monthly_raw)"
         local vps_rx=${vps_raw[0]:-0}
         local vps_tx=${vps_raw[1]:-0}
         if [ "$billing_mode" = "double" ]; then
@@ -349,9 +352,12 @@ get_nftables_counter_data() {
         return 0
     fi
 
-    local counter_key=$(get_counter_key "$port")
-    local in_name=$(get_counter_name "$counter_key" in)
-    local out_name=$(get_counter_name "$counter_key" out)
+    local counter_key
+    counter_key=$(get_counter_key "$port")
+    local in_name
+    in_name=$(get_counter_name "$counter_key" in)
+    local out_name
+    out_name=$(get_counter_name "$counter_key" out)
 
     # 兼容 nft>=1.0.x 单行与旧版分行格式；缺失按 0
     if get_nft_table_dump; then
@@ -387,8 +393,10 @@ save_traffic_data() (
     flock 6 || return 1
     NFT_TABLE_CACHE=''
     get_nft_table_dump || return 1
-    local temp_file=$(mktemp)
-    local active_ports=($(get_active_ports 2>/dev/null || true))
+    local temp_file
+    temp_file=$(mktemp)
+    local -a active_ports
+    mapfile -t active_ports < <(get_active_ports 2>/dev/null || true)
 
     # 伪端口 00 数据存 vps_traffic.json，不写入 nft 备份
     local ports_for_backup=()
@@ -406,12 +414,13 @@ save_traffic_data() (
     echo '{}' > "$temp_file"
 
     for port in "${ports_for_backup[@]}"; do
-        local traffic_data=($(get_nftables_counter_data "$port"))
+        local -a traffic_data
+        read -ra traffic_data <<< "$(get_nftables_counter_data "$port")"
         local current_input=${traffic_data[0]}
         local current_output=${traffic_data[1]}
 
-        if [ $current_input -gt 0 ] || [ $current_output -gt 0 ]; then
-            jq ".\"$port\" = {\"input\": $current_input, \"output\": $current_output, \"backup_time\": \"$(get_beijing_time -Iseconds)\"}" \
+        if [ "$current_input" -gt 0 ] || [ "$current_output" -gt 0 ]; then
+            jq --arg k "$port" --argjson i "$current_input" --argjson o "$current_output" --arg now "$(get_beijing_time -Iseconds)" '.[$k]={input:$i,output:$o,backup_time:$now}' \
                 "$temp_file" > "${temp_file}.tmp" && mv "${temp_file}.tmp" "$temp_file"
         fi
     done
@@ -420,7 +429,8 @@ save_traffic_data() (
 )
 
 restore_monitoring_if_needed() {
-    local active_ports=($(get_active_ports 2>/dev/null || true))
+    local -a active_ports
+    mapfile -t active_ports < <(get_active_ports 2>/dev/null || true)
 
     # 排除伪端口 00，防止误判触发全量规则重建
     local real_ports=()
@@ -440,7 +450,8 @@ restore_monitoring_if_needed() {
     else
         local port
         for port in "${real_ports[@]}"; do
-            local out_name=$(get_counter_name "$(get_counter_key "$port")" out)
+            local out_name
+            out_name=$(get_counter_name "$(get_counter_key "$port")" out)
 
             if ! grep -q "^[[:space:]]*counter $out_name {" <<< "$NFT_TABLE_CACHE" \
                 || ! grep -q "counter name \"$out_name\"" <<< "$NFT_TABLE_CACHE"; then
@@ -461,18 +472,23 @@ restore_traffic_data_from_backup() {
         return 0
     fi
 
-    local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
-    local family=$(jq -r '.nftables.family' "$CONFIG_FILE")
-    local backup_ports=($(jq -r 'keys[]' "$TRAFFIC_DATA_FILE" 2>/dev/null || true))
+    local table_name
+    table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
+    local family
+    family=$(jq -r '.nftables.family' "$CONFIG_FILE")
+    local -a backup_ports
+    mapfile -t backup_ports < <(jq -r 'keys[]' "$TRAFFIC_DATA_FILE" 2>/dev/null || true)
 
     for port in "${backup_ports[@]}"; do
         [ "$port" = "$VPS_PORT_ID" ] && continue
-        jq -e ".ports.\"$port\"" "$CONFIG_FILE" >/dev/null 2>&1 || continue
+        jq -e --arg k "$port" '.ports[$k]' "$CONFIG_FILE" >/dev/null 2>&1 || continue
 
-        local backup_input=$(jq -r ".\"$port\".input // 0" "$TRAFFIC_DATA_FILE" 2>/dev/null || echo "0")
-        local backup_output=$(jq -r ".\"$port\".output // 0" "$TRAFFIC_DATA_FILE" 2>/dev/null || echo "0")
+        local backup_input
+        backup_input=$(jq -r --arg k "$port" '.[$k].input // 0' "$TRAFFIC_DATA_FILE" 2>/dev/null || echo "0")
+        local backup_output
+        backup_output=$(jq -r --arg k "$port" '.[$k].output // 0' "$TRAFFIC_DATA_FILE" 2>/dev/null || echo "0")
 
-        if [ $backup_input -gt 0 ] || [ $backup_output -gt 0 ]; then
+        if [ "$backup_input" -gt 0 ] || [ "$backup_output" -gt 0 ]; then
             restore_counter_value "$port" "$backup_input" "$backup_output"
         fi
     done
@@ -488,56 +504,70 @@ restore_counter_value() {
     [ "$port" = "$VPS_PORT_ID" ] && return 0
 
     NFT_TABLE_CACHE=""
-    local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
-    local family=$(jq -r '.nftables.family' "$CONFIG_FILE")
-    local billing_mode=$(jq -r ".ports.\"$port\".billing_mode // \"double\"" "$CONFIG_FILE")
+    local table_name
+    table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
+    local family
+    family=$(jq -r '.nftables.family' "$CONFIG_FILE")
+    local billing_mode
+    billing_mode=$(jq -r --arg k "$port" '.ports[$k].billing_mode // "double"' "$CONFIG_FILE")
 
-    local counter_key=$(get_counter_key "$port")
-    local in_name=$(get_counter_name "$counter_key" in)
-    local out_name=$(get_counter_name "$counter_key" out)
+    local counter_key
+    counter_key=$(get_counter_key "$port")
+    local in_name
+    in_name=$(get_counter_name "$counter_key" in)
+    local out_name
+    out_name=$(get_counter_name "$counter_key" out)
 
     # 内核计数器优先保留；nftables 0.9.3 语法不兼容带花括号的初值
     if [ "$billing_mode" = "double" ]; then
         if ! nft_counter_exists "$in_name" \
-            && ! nft add counter $family $table_name "$in_name" packets 0 bytes $target_input 2>/dev/null; then
+            && ! nft add counter "$family" "$table_name" "$in_name" packets 0 bytes "$target_input" 2>/dev/null; then
             log_notification "恢复计数器 $in_name 失败 (端口 $port)"
         fi
     fi
     if ! nft_counter_exists "$out_name" \
-        && ! nft add counter $family $table_name "$out_name" packets 0 bytes $target_output 2>/dev/null; then
+        && ! nft add counter "$family" "$table_name" "$out_name" packets 0 bytes "$target_output" 2>/dev/null; then
         log_notification "恢复计数器 $out_name 失败 (端口 $port)"
     fi
 }
 
 restore_all_monitoring_rules() {
-    local active_ports=($(get_active_ports))
+    local -a active_ports
+    mapfile -t active_ports < <(get_active_ports)
 
     for port in "${active_ports[@]}"; do
         if [ "$port" = "$VPS_PORT_ID" ]; then
-            local vps_limit_enabled=$(jq -r ".ports.\"$port\".bandwidth_limit.enabled // false" "$CONFIG_FILE")
-            local vps_rate_limit=$(jq -r ".ports.\"$port\".bandwidth_limit.rate // \"unlimited\"" "$CONFIG_FILE")
+            local vps_limit_enabled
+            vps_limit_enabled=$(jq -r --arg k "$port" '.ports[$k].bandwidth_limit.enabled // false' "$CONFIG_FILE")
+            local vps_rate_limit
+            vps_rate_limit=$(jq -r --arg k "$port" '.ports[$k].bandwidth_limit.rate // "unlimited"' "$CONFIG_FILE")
             if [ "$vps_limit_enabled" = "true" ] && [ "$vps_rate_limit" != "unlimited" ]; then
-                local vps_tc_limit=$(convert_bandwidth_to_tc "$vps_rate_limit")
+                local vps_tc_limit
+                vps_tc_limit=$(convert_bandwidth_to_tc "$vps_rate_limit")
                 if [ -n "$vps_tc_limit" ]; then
                     apply_tc_limit "$port" "$vps_tc_limit" || true
                 fi
             fi
-            setup_port_auto_reset_cron "$port"
             continue
         fi
 
         add_nftables_rules "$port"
 
-        local quota_enabled=$(jq -r ".ports.\"$port\".quota.enabled // false" "$CONFIG_FILE")
-        local monthly_limit=$(jq -r ".ports.\"$port\".quota.monthly_limit // \"unlimited\"" "$CONFIG_FILE")
+        local quota_enabled
+        quota_enabled=$(jq -r --arg k "$port" '.ports[$k].quota.enabled // false' "$CONFIG_FILE")
+        local monthly_limit
+        monthly_limit=$(jq -r --arg k "$port" '.ports[$k].quota.monthly_limit // "unlimited"' "$CONFIG_FILE")
         if [ "$quota_enabled" = "true" ] && [ "$monthly_limit" != "unlimited" ]; then
             apply_nftables_quota "$port" "$monthly_limit"
         fi
 
-        local limit_enabled=$(jq -r ".ports.\"$port\".bandwidth_limit.enabled // false" "$CONFIG_FILE")
-        local rate_limit=$(jq -r ".ports.\"$port\".bandwidth_limit.rate // \"unlimited\"" "$CONFIG_FILE")
+        local limit_enabled
+        limit_enabled=$(jq -r --arg k "$port" '.ports[$k].bandwidth_limit.enabled // false' "$CONFIG_FILE")
+        local rate_limit
+        rate_limit=$(jq -r --arg k "$port" '.ports[$k].bandwidth_limit.rate // "unlimited"' "$CONFIG_FILE")
         if [ "$limit_enabled" = "true" ] && [ "$rate_limit" != "unlimited" ]; then
-            local tc_limit=$(convert_bandwidth_to_tc "$rate_limit")
+            local tc_limit
+            tc_limit=$(convert_bandwidth_to_tc "$rate_limit")
             if [ -n "$tc_limit" ]; then
                 apply_tc_limit "$port" "$tc_limit" || true
             fi
@@ -545,7 +575,6 @@ restore_all_monitoring_rules() {
 
         check_and_apply_expiry "$port"
 
-        setup_port_auto_reset_cron "$port"
     done
 }
 
@@ -558,7 +587,7 @@ calculate_total_traffic() {
             echo $((input_bytes + output_bytes))
             ;;
         "single"|*)
-            echo $output_bytes
+            echo "$output_bytes"
             ;;
     esac
 }
@@ -569,7 +598,8 @@ node_paused() {
 
 get_port_status_label() {
     local port=$1
-    local port_config=$(jq -r ".ports.\"$port\"" "$CONFIG_FILE" 2>/dev/null)
+    local port_config
+    port_config=$(jq -r --arg k "$port" '.ports[$k]' "$CONFIG_FILE" 2>/dev/null)
 
     # 空 remark 注入 0x01 占位，防止 IFS 空白折叠吞掉字段
     local fields
@@ -608,8 +638,10 @@ get_port_status_label() {
 
     if [ "$quota_enabled" = "true" ]; then
         if [ "$monthly_limit" != "unlimited" ]; then
-            local current_usage=$(get_port_monthly_usage "$port")
-            local limit_bytes=$(parse_size_to_bytes "$monthly_limit")
+            local current_usage
+            current_usage=$(get_port_monthly_usage "$port")
+            local limit_bytes
+            limit_bytes=$(parse_size_to_bytes "$monthly_limit")
 
             local quota_display="$monthly_limit"
             if [ "$billing_mode" = "double" ]; then
@@ -619,12 +651,13 @@ get_port_status_label() {
             fi
 
             if [ "$reset_day" != "null" ]; then
-                local time_info=($(get_beijing_month_year))
+                local -a time_info
+                read -ra time_info <<< "$(get_beijing_month_year)"
                 local current_day=${time_info[0]}
                 local current_month=${time_info[1]}
                 local next_month=$current_month
 
-                if [ $current_day -ge $reset_day ]; then
+                if [ "$current_day" -ge "$reset_day" ]; then
                     next_month=$((current_month + 1))
                     if [ $next_month -gt 12 ]; then
                         next_month=1
@@ -668,17 +701,20 @@ get_port_status_label() {
 
 get_port_monthly_usage() {
     local port=$1
-    local traffic_data=($(get_nftables_counter_data "$port"))
+    local -a traffic_data
+    read -ra traffic_data <<< "$(get_nftables_counter_data "$port")"
     local input_bytes=${traffic_data[0]}
     local output_bytes=${traffic_data[1]}
-    local billing_mode=$(jq -r ".ports.\"$port\".billing_mode // \"double\"" "$CONFIG_FILE")
+    local billing_mode
+    billing_mode=$(jq -r --arg k "$port" '.ports[$k].billing_mode // "double"' "$CONFIG_FILE")
 
     calculate_total_traffic "$input_bytes" "$output_bytes" "$billing_mode"
 }
 
 validate_bandwidth() {
     local input="$1"
-    local lower_input=$(echo "$input" | tr '[:upper:]' '[:lower:]')
+    local lower_input
+    lower_input=$(echo "$input" | tr '[:upper:]' '[:lower:]')
 
     if [[ "$input" == "0" ]]; then
         return 0
@@ -691,7 +727,8 @@ validate_bandwidth() {
 
 validate_quota() {
     local input="$1"
-    local lower_input=$(echo "$input" | tr '[:upper:]' '[:lower:]')
+    local lower_input
+    lower_input=$(echo "$input" | tr '[:upper:]' '[:lower:]')
 
     if [[ "$input" == "0" ]]; then
         return 0
@@ -704,8 +741,10 @@ validate_quota() {
 
 parse_size_to_bytes() {
     local size_str=$1
-    local number=$(echo "$size_str" | grep -o '^[0-9]\+' || true)
-    local unit=$(echo "$size_str" | grep -o '[A-Za-z]\+$' | tr '[:lower:]' '[:upper:]' || true)
+    local number
+    number=$(echo "$size_str" | grep -o '^[0-9]\+' || true)
+    local unit
+    unit=$(echo "$size_str" | grep -o '[A-Za-z]\+$' | tr '[:lower:]' '[:upper:]' || true)
 
     [ -z "$number" ] && echo "0" && return 0
 
@@ -752,7 +791,8 @@ vps_read_data() {
 
 vps_write_data() {
     local data="$1"
-    local temp_file=$(mktemp)
+    local temp_file
+    temp_file=$(mktemp)
     printf '%s' "$data" > "$temp_file"
     mv "$temp_file" "$VPS_DATA_FILE"
 }
@@ -766,19 +806,24 @@ vps_read_iface_raw() {
 collect_vps_traffic() {
     command -v jq >/dev/null 2>&1 || return 0
 
-    local ifaces=($(list_vps_interfaces 2>/dev/null || true))
+    local -a ifaces
+    mapfile -t ifaces < <(list_vps_interfaces 2>/dev/null || true)
     if [ ${#ifaces[@]} -eq 0 ]; then
         return 0
     fi
 
-    local current_boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo "unknown")
-    local now=$(get_beijing_time +%s)
+    local current_boot_id
+    current_boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo "unknown")
+    local now
+    now=$(get_beijing_time +%s)
 
     # 尝试加锁 2 秒，防 cron/推送并发持锁阻塞交互
     vps_lock 2 || return 0
 
-    local data=$(vps_read_data)
-    local last_boot_id=$(printf '%s' "$data" | jq -r '.lifetime_raw.boot_id // ""' 2>/dev/null || echo "")
+    local data
+    data=$(vps_read_data)
+    local last_boot_id
+    last_boot_id=$(printf '%s' "$data" | jq -r '.lifetime_raw.boot_id // ""' 2>/dev/null || echo "")
     local file_exists=false
     [ -f "$VPS_DATA_FILE" ] && file_exists=true
 
@@ -840,16 +885,20 @@ collect_vps_traffic() {
 }
 
 get_vps_monthly_raw() {
-    local data=$(vps_read_data)
-    local total_rx=$(printf '%s' "$data" | jq -r '[.monthly.ifaces[]?.rx_bytes] | add // 0' 2>/dev/null || echo 0)
-    local total_tx=$(printf '%s' "$data" | jq -r '[.monthly.ifaces[]?.tx_bytes] | add // 0' 2>/dev/null || echo 0)
+    local data
+    data=$(vps_read_data)
+    local total_rx
+    total_rx=$(printf '%s' "$data" | jq -r '[.monthly.ifaces[]?.rx_bytes] | add // 0' 2>/dev/null || echo 0)
+    local total_tx
+    total_tx=$(printf '%s' "$data" | jq -r '[.monthly.ifaces[]?.tx_bytes] | add // 0' 2>/dev/null || echo 0)
     [[ "$total_rx" =~ ^[0-9]+$ ]] || total_rx=0
     [[ "$total_tx" =~ ^[0-9]+$ ]] || total_tx=0
     echo "$total_rx $total_tx"
 }
 
 get_vps_interface_names() {
-    local data=$(vps_read_data)
+    local data
+    data=$(vps_read_data)
     printf '%s' "$data" | jq -r '.monthly.ifaces // {} | keys[]' 2>/dev/null || true
 }
 
@@ -1080,7 +1129,8 @@ derive_rule_id() {
     if is_port_group "$key"; then
         assign_group_rule_id "$key"
     elif is_port_range "$key"; then
-        local mark=$(generate_port_range_mark "$key")
+        local mark
+        mark=$(generate_port_range_mark "$key")
         echo $(( 0x2000 + mark % 0xE000 ))
     else
         echo "$key"
@@ -1166,8 +1216,10 @@ migrate_notifications_schema() {
 
 generate_port_range_mark() {
     local port_range=$1
-    local start_port=$(echo "$port_range" | cut -d'-' -f1)
-    local end_port=$(echo "$port_range" | cut -d'-' -f2)
+    local start_port
+    start_port=$(echo "$port_range" | cut -d'-' -f1)
+    local end_port
+    end_port=$(echo "$port_range" | cut -d'-' -f2)
     echo $(( (start_port * 1000 + end_port) % 65536 ))
 }
 
@@ -1197,9 +1249,9 @@ calculate_effective_rate_kbps() {
 
 format_tc_burst() {
     local burst_bytes=$1
-    if [ $burst_bytes -lt 1024 ]; then
+    if [ "$burst_bytes" -lt 1024 ]; then
         echo "${burst_bytes}"
-    elif [ $burst_bytes -lt 1048576 ]; then
+    elif [ "$burst_bytes" -lt 1048576 ]; then
         echo "$((burst_bytes / 1024))k"
     else
         echo "$((burst_bytes / 1048576))m"
@@ -1209,19 +1261,22 @@ format_tc_burst() {
 parse_tc_rate_to_kbps() {
     local total_limit=$1
     if [[ "$total_limit" =~ gbit$ ]]; then
-        local rate=$(echo "$total_limit" | sed 's/gbit$//')
+        local rate
+        rate=$(echo "$total_limit" | sed 's/gbit$//')
         echo $((rate * 1000000))
     elif [[ "$total_limit" =~ mbit$ ]]; then
-        local rate=$(echo "$total_limit" | sed 's/mbit$//')
+        local rate
+        rate=$(echo "$total_limit" | sed 's/mbit$//')
         echo $((rate * 1000))
     else
-        echo $(echo "$total_limit" | sed 's/kbit$//')
+        echo "${total_limit%kbit}"
     fi
 }
 
 convert_bandwidth_to_tc() {
     local rate="$1"
-    local lower=$(echo "$rate" | tr '[:upper:]' '[:lower:]')
+    local lower
+    lower=$(echo "$rate" | tr '[:upper:]' '[:lower:]')
     if [[ "$lower" =~ kbps$ ]]; then
         echo "${lower/%kbps/kbit}"
     elif [[ "$lower" =~ mbps$ ]]; then
@@ -1233,19 +1288,24 @@ convert_bandwidth_to_tc() {
 
 generate_tc_class_id() {
     local port=$1
-    local rule_id=$(get_rule_id "$port")
+    local rule_id
+    rule_id=$(get_rule_id "$port")
     get_tc_class_id "$rule_id"
 }
 
 get_daily_total_traffic() {
     local total_bytes=0
-    local ports=($(get_monitored_ports))
+    local -a ports
+    mapfile -t ports < <(get_monitored_ports)
     for port in "${ports[@]}"; do
-        local traffic_data=($(get_nftables_counter_data "$port"))
+        local -a traffic_data
+        read -ra traffic_data <<< "$(get_nftables_counter_data "$port")"
         local input_bytes=${traffic_data[0]}
         local output_bytes=${traffic_data[1]}
-        local billing_mode=$(jq -r ".ports.\"$port\".billing_mode // \"double\"" "$CONFIG_FILE")
-        local port_total=$(calculate_total_traffic "$input_bytes" "$output_bytes" "$billing_mode")
+        local billing_mode
+        billing_mode=$(jq -r --arg k "$port" '.ports[$k].billing_mode // "double"' "$CONFIG_FILE")
+        local port_total
+        port_total=$(calculate_total_traffic "$input_bytes" "$output_bytes" "$billing_mode")
         total_bytes=$(( total_bytes + port_total ))
     done
     format_bytes $total_bytes
@@ -1253,19 +1313,25 @@ get_daily_total_traffic() {
 
 format_vps_traffic_line() {
     local format_type="$1"
-    local ifaces=($(get_vps_interface_names))
+    local -a ifaces
+    mapfile -t ifaces < <(get_vps_interface_names)
     if [ ${#ifaces[@]} -eq 0 ]; then
         return 0
     fi
 
-    local billing_mode=$(jq -r ".ports.\"$VPS_PORT_ID\".billing_mode // \"double\"" "$CONFIG_FILE")
-    local status_label=$(get_port_status_label "$VPS_PORT_ID")
-    local data=$(vps_read_data)
+    local billing_mode
+    billing_mode=$(jq -r --arg k "$VPS_PORT_ID" '.ports[$k].billing_mode // "double"' "$CONFIG_FILE")
+    local status_label
+    status_label=$(get_port_status_label "$VPS_PORT_ID")
+    local data
+    data=$(vps_read_data)
     local result=""
 
     for iface in "${ifaces[@]}"; do
-        local m_rx=$(printf '%s' "$data" | jq -r --arg i "$iface" '.monthly.ifaces[$i].rx_bytes // 0' 2>/dev/null || echo 0)
-        local m_tx=$(printf '%s' "$data" | jq -r --arg i "$iface" '.monthly.ifaces[$i].tx_bytes // 0' 2>/dev/null || echo 0)
+        local m_rx
+        m_rx=$(printf '%s' "$data" | jq -r --arg i "$iface" '.monthly.ifaces[$i].rx_bytes // 0' 2>/dev/null || echo 0)
+        local m_tx
+        m_tx=$(printf '%s' "$data" | jq -r --arg i "$iface" '.monthly.ifaces[$i].tx_bytes // 0' 2>/dev/null || echo 0)
         [[ "$m_rx" =~ ^[0-9]+$ ]] || m_rx=0
         [[ "$m_tx" =~ ^[0-9]+$ ]] || m_tx=0
 
@@ -1277,10 +1343,14 @@ format_vps_traffic_line() {
         else
             output_bytes=$m_tx
         fi
-        local total_bytes=$(calculate_total_traffic "$input_bytes" "$output_bytes" "$billing_mode")
-        local total_formatted=$(format_bytes $total_bytes)
-        local input_formatted=$(format_bytes $input_bytes)
-        local output_formatted=$(format_bytes $output_bytes)
+        local total_bytes
+        total_bytes=$(calculate_total_traffic "$input_bytes" "$output_bytes" "$billing_mode")
+        local total_formatted
+        total_formatted=$(format_bytes "$total_bytes")
+        local input_formatted
+        input_formatted=$(format_bytes $input_bytes)
+        local output_formatted
+        output_formatted=$(format_bytes "$output_bytes")
 
         if [ "$format_type" = "display" ]; then
             result+="整机总流量:${GREEN}${iface}${NC} | 总流量:${GREEN}$total_formatted${NC} | 上行(入站): ${GREEN}$input_formatted${NC} | 下行(出站):${GREEN}$output_formatted${NC} | ${YELLOW}$status_label${NC}
@@ -1299,20 +1369,28 @@ format_vps_traffic_line() {
 
 format_port_list() {
     local format_type="$1"
-    local active_ports=($(get_monitored_ports))
+    local -a active_ports
+    mapfile -t active_ports < <(get_monitored_ports)
     local result=""
 
     for port in "${active_ports[@]}"; do
-        local traffic_data=($(get_nftables_counter_data "$port"))
+        local -a traffic_data
+        read -ra traffic_data <<< "$(get_nftables_counter_data "$port")"
         local input_bytes=${traffic_data[0]}
         local output_bytes=${traffic_data[1]}
-        local billing_mode=$(jq -r ".ports.\"$port\".billing_mode // \"double\"" "$CONFIG_FILE")
-        local total_bytes=$(calculate_total_traffic "$input_bytes" "$output_bytes" "$billing_mode")
-        local total_formatted=$(format_bytes $total_bytes)
-        local output_formatted=$(format_bytes $output_bytes)
-        local status_label=$(get_port_status_label "$port")
+        local billing_mode
+        billing_mode=$(jq -r --arg k "$port" '.ports[$k].billing_mode // "double"' "$CONFIG_FILE")
+        local total_bytes
+        total_bytes=$(calculate_total_traffic "$input_bytes" "$output_bytes" "$billing_mode")
+        local total_formatted
+        total_formatted=$(format_bytes "$total_bytes")
+        local output_formatted
+        output_formatted=$(format_bytes "$output_bytes")
+        local status_label
+        status_label=$(get_port_status_label "$port")
 
-        local input_formatted=$(format_bytes $input_bytes)
+        local input_formatted
+        input_formatted=$(format_bytes "$input_bytes")
 
         if [ "$format_type" = "display" ]; then
             echo -e "${GREEN}$(get_port_display_name "$port")${NC} | 总流量:${GREEN}$total_formatted${NC} | 上行(入站): ${GREEN}$input_formatted${NC} | 下行(出站):${GREEN}$output_formatted${NC} | ${YELLOW}$status_label${NC}"
@@ -1333,9 +1411,11 @@ $(get_port_display_name "$port") | 总流量:${total_formatted} | 上行(入站)
 show_main_menu() {
     clear
 
-    local active_ports=($(get_monitored_ports))
+    local -a active_ports
+    mapfile -t active_ports < <(get_monitored_ports)
     local port_count=${#active_ports[@]}
-    local daily_total=$(get_daily_total_traffic)
+    local daily_total
+    daily_total=$(get_daily_total_traffic)
     collect_vps_traffic
 
     echo -e "${BLUE}=== 端口流量狗 v$SCRIPT_VERSION ===${NC}"
@@ -1343,12 +1423,13 @@ show_main_menu() {
     echo -e "${GREEN}一只轻巧的‘守护犬’，时刻守护你的端口流量 | 快捷命令: dog${NC}"
     echo
 
-    local vps_lines=$(format_vps_traffic_line "display")
+    local vps_lines
+    vps_lines=$(format_vps_traffic_line "display")
     [ -n "$vps_lines" ] && echo -e "$vps_lines"
     echo -e "${GREEN}状态: 监控中${NC} | ${BLUE}监控项: ${port_count}个${NC} | ${YELLOW}端口总流量: $daily_total${NC}"
     echo "────────────────────────────────────────────────────────"
 
-    if [ $port_count -gt 0 ]; then
+    if [ "$port_count" -gt 0 ]; then
         format_port_list "display"
     else
         echo -e "${YELLOW}暂无监控端口${NC}"
@@ -1362,7 +1443,7 @@ show_main_menu() {
     echo -e "${BLUE}7.${NC} 通知管理              ${BLUE}8.${NC} sing-box 节点管理"
     echo -e "${BLUE}0.${NC} 退出"
     echo
-    read -p "请选择操作 [0-8]: " choice
+    read -r -p "请选择操作 [0-8]: " choice
 
     case $choice in
         1) manage_port_monitoring ;;
@@ -1398,7 +1479,7 @@ manage_port_monitoring() {
     echo "2. 删除端口监控"
     echo "0. 返回主菜单"
     echo
-    read -p "请选择操作 [0-2]: " choice
+    read -r -p "请选择操作 [0-2]: " choice
 
     case $choice in
         1) add_port_monitoring ;;
@@ -1439,7 +1520,7 @@ add_port_monitoring() {
     echo "────────────────────────────────────────────────────────"
 
     declare -A program_ports=()
-    while read line; do
+    while read -r line; do
         if [[ "$line" =~ LISTEN|UNCONN ]]; then
             local_addr=$(echo "$line" | awk '{print $5}')
             port=$(echo "$local_addr" | grep -o ':[0-9]*$' | cut -d':' -f2 || true)
@@ -1459,8 +1540,8 @@ add_port_monitoring() {
 
     if [ ${#program_ports[@]} -gt 0 ]; then
         for program in $(printf '%s\n' "${!program_ports[@]}" | sort); do
-            ports="${program_ports[$program]}"
-            printf "%-10s | %-9s\n" "$program" "$ports"
+            local shown_ports="${program_ports[$program]}"
+            printf "%-10s | %-9s\n" "$program" "$shown_ports"
         done
     else
         echo "无活跃端口"
@@ -1469,6 +1550,7 @@ add_port_monitoring() {
     echo "────────────────────────────────────────────────────────"
     echo
 
+    local port_input=""
     read_user_choice manage_port_monitoring "请输入要监控的端口（;分隔独立监控项，,分隔同组共享端口，-表端口段，如 443,80;22222） [0返回]: " port_input || return
 
     local PORTS=()
@@ -1480,7 +1562,7 @@ add_port_monitoring() {
     local valid_ports=()
 
     for port in "${PORTS[@]}"; do
-        if jq -e ".ports.\"$port\"" "$CONFIG_FILE" >/dev/null 2>&1; then
+        if jq -e --arg k "$port" '.ports[$k]' "$CONFIG_FILE" >/dev/null 2>&1; then
             echo -e "${YELLOW}监控项 $port 已在监控列表中，跳过${NC}"
             continue
         fi
@@ -1495,7 +1577,8 @@ add_port_monitoring() {
         return
     fi
 
-    local existing_keys=($(get_monitored_ports))
+    local -a existing_keys
+    mapfile -t existing_keys < <(get_monitored_ports)
     if ! check_units_overlap "${valid_ports[@]}" "${existing_keys[@]}"; then
         sleep 2
         manage_port_monitoring
@@ -1513,7 +1596,7 @@ add_port_monitoring() {
     echo "请选择统计模式:"
     echo "1. 双向流量统计"
     echo "2. 单向流量统计"
-    read -p "请选择(回车默认1) [1-2]: " billing_choice
+    read -r -p "请选择(回车默认1) [1-2]: " billing_choice
 
     local billing_mode="double"
     case $billing_choice in
@@ -1523,12 +1606,13 @@ add_port_monitoring() {
     esac
 
     echo
-    local port_list=$(IFS=','; echo "${valid_ports[*]}")
+    local port_list
+    port_list=$(IFS=','; echo "${valid_ports[*]}")
     while true; do
         echo "为端口 $port_list 设置流量配额（总量控制）:"
         echo "请输入配额值（0为无限制）（要带单位MB/GB/T）:"
         echo "(多端口分别配额使用逗号,分隔)(只输入一个值，应用到所有端口):"
-        read -p "流量配额(回车默认0): " quota_input
+        read -r -p "流量配额(回车默认0): " quota_input
 
         if [ -z "$quota_input" ]; then
             quota_input="0"
@@ -1582,13 +1666,15 @@ add_port_monitoring() {
     local added_count=0
     for i in "${!valid_ports[@]}"; do
         local port="${valid_ports[$i]}"
-        local quota=$(echo "${QUOTAS[$i]}" | tr -d ' ')
+        local quota
+        quota=$(echo "${QUOTAS[$i]}" | tr -d ' ')
         local remark=""
-        if [ ${#REMARKS[@]} -gt $i ]; then
+        if [ ${#REMARKS[@]} -gt "$i" ]; then
             remark=$(echo "${REMARKS[$i]}" | tr -d ' ')
         fi
 
-        local display_name=$(get_port_display_name "$port")
+        local display_name
+        display_name=$(get_port_display_name "$port")
         if ! create_port_config "$port" "$billing_mode" "$quota" "$remark"; then
             echo -e "${RED}✗ $display_name 监控配置保存失败，已跳过该端口；请检查配置文件 JSON 格式和写入权限${NC}"
             continue
@@ -1628,7 +1714,8 @@ remove_port_monitoring() {
     echo -e "${BLUE}=== 删除端口监控 ===${NC}"
     echo
 
-    local active_ports=($(get_monitored_ports))
+    local -a active_ports
+    mapfile -t active_ports < <(get_monitored_ports)
 
     if [ ${#active_ports[@]} -eq 0 ]; then
         echo "暂无可删除的监控端口"
@@ -1640,12 +1727,15 @@ remove_port_monitoring() {
     echo "当前监控的端口:"
     for i in "${!active_ports[@]}"; do
         local port=${active_ports[$i]}
-        local status_label=$(get_port_status_label "$port")
+        local status_label
+        status_label=$(get_port_status_label "$port")
         echo "$((i+1)). $(get_port_display_name "$port") $status_label"
     done
     echo "0. 返回上级菜单"
     echo
 
+
+    local choice_input=""
     read_user_choice manage_port_monitoring "请选择要删除的端口（多端口使用逗号,分隔） [0返回]: " choice_input || return
 
     local valid_choices=()
@@ -1671,7 +1761,7 @@ remove_port_monitoring() {
     done
     echo
 
-    read -p "确认删除这些端口的监控? [y/N]: " confirm
+    read -r -p "确认删除这些端口的监控? [y/N]: " confirm
     if [[ "$confirm" =~ ^[Yy]$ ]]; then
         local deleted_count=0
         for port in "${ports_to_delete[@]}"; do
@@ -1709,15 +1799,17 @@ remove_port_monitoring() {
             while read -r sel; do
                 [ -z "$sel" ] && continue
                 if is_port_range "$sel"; then
-                    local start_port=$(echo "$sel" | cut -d'-' -f1)
-                    local end_port=$(echo "$sel" | cut -d'-' -f2)
+                    local start_port
+                    start_port=$(echo "$sel" | cut -d'-' -f1)
+                    local end_port
+                    end_port=$(echo "$sel" | cut -d'-' -f2)
                     for ((p=start_port; p<=end_port; p++)); do
                         conntrack -D -p tcp --dport $p 2>/dev/null || true
                         conntrack -D -p udp --dport $p 2>/dev/null || true
                     done
                 else
-                    conntrack -D -p tcp --dport $sel 2>/dev/null || true
-                    conntrack -D -p udp --dport $sel 2>/dev/null || true
+                    conntrack -D -p tcp --dport "$sel" 2>/dev/null || true
+                    conntrack -D -p udp --dport "$sel" 2>/dev/null || true
                 fi
             done < <(port_selectors "$port")
         done
@@ -1725,7 +1817,8 @@ remove_port_monitoring() {
         echo -e "${GREEN}网络状态已清理，现有连接的限制应该已解除${NC}"
         echo -e "${YELLOW}提示：新建连接将不受任何限制${NC}"
 
-        local remaining_ports=($(get_monitored_ports))
+        local -a remaining_ports
+        mapfile -t remaining_ports < <(get_monitored_ports)
         if [ ${#remaining_ports[@]} -eq 0 ]; then
             echo -e "${YELLOW}所有端口已删除（整机流量监控保持开启），自动重置功能已停用${NC}"
         fi
@@ -1743,53 +1836,60 @@ add_nftables_rules() {
     [ "$port" = "$VPS_PORT_ID" ] && return 0
 
     NFT_TABLE_CACHE=""
-    local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
-    local family=$(jq -r '.nftables.family' "$CONFIG_FILE")
-    local billing_mode=$(jq -r ".ports.\"$port\".billing_mode // \"double\"" "$CONFIG_FILE")
-    local counter_key=$(get_counter_key "$port")
-    local in_name=$(get_counter_name "$counter_key" in)
-    local out_name=$(get_counter_name "$counter_key" out)
+    local table_name
+    table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
+    local family
+    family=$(jq -r '.nftables.family' "$CONFIG_FILE")
+    local billing_mode
+    billing_mode=$(jq -r --arg k "$port" '.ports[$k].billing_mode // "double"' "$CONFIG_FILE")
+    local counter_key
+    counter_key=$(get_counter_key "$port")
+    local in_name
+    in_name=$(get_counter_name "$counter_key" in)
+    local out_name
+    out_name=$(get_counter_name "$counter_key" out)
 
     remove_port_rules_by_pattern "$port"
 
     if [ "$billing_mode" = "double" ]; then
         nft_counter_exists "$in_name" || \
-            nft add counter $family $table_name "$in_name" 2>/dev/null || true
+            nft add counter "$family" "$table_name" "$in_name" 2>/dev/null || true
     fi
     nft_counter_exists "$out_name" || \
-        nft add counter $family $table_name "$out_name" 2>/dev/null || true
+        nft add counter "$family" "$table_name" "$out_name" 2>/dev/null || true
 
     local sel
     while read -r sel; do
         [ -z "$sel" ] && continue
-        local mark_clause=""
+        local -a mark_clause=()
         if is_port_range "$sel"; then
-            local mark_id=$(generate_port_range_mark "$sel")
-            mark_clause=" meta mark set $mark_id"
+            local mark_id
+            mark_id=$(generate_port_range_mark "$sel")
+            mark_clause=(meta mark set "$mark_id")
         fi
 
         if [ "$billing_mode" = "double" ]; then
-            nft add rule $family $table_name input tcp dport $sel$mark_clause counter name "$in_name" 2>/dev/null || true
-            nft add rule $family $table_name input udp dport $sel$mark_clause counter name "$in_name" 2>/dev/null || true
-            nft add rule $family $table_name forward tcp dport $sel$mark_clause counter name "$in_name" 2>/dev/null || true
-            nft add rule $family $table_name forward udp dport $sel$mark_clause counter name "$in_name" 2>/dev/null || true
-            nft add rule $family $table_name input tcp dport $sel$mark_clause counter name "$in_name" 2>/dev/null || true
-            nft add rule $family $table_name input udp dport $sel$mark_clause counter name "$in_name" 2>/dev/null || true
-            nft add rule $family $table_name forward tcp dport $sel$mark_clause counter name "$in_name" 2>/dev/null || true
-            nft add rule $family $table_name forward udp dport $sel$mark_clause counter name "$in_name" 2>/dev/null || true
-            nft add rule $family $table_name output tcp sport $sel$mark_clause counter name "$out_name" 2>/dev/null || true
-            nft add rule $family $table_name output udp sport $sel$mark_clause counter name "$out_name" 2>/dev/null || true
-            nft add rule $family $table_name forward tcp sport $sel$mark_clause counter name "$out_name" 2>/dev/null || true
-            nft add rule $family $table_name forward udp sport $sel$mark_clause counter name "$out_name" 2>/dev/null || true
-            nft add rule $family $table_name output tcp sport $sel$mark_clause counter name "$out_name" 2>/dev/null || true
-            nft add rule $family $table_name output udp sport $sel$mark_clause counter name "$out_name" 2>/dev/null || true
-            nft add rule $family $table_name forward tcp sport $sel$mark_clause counter name "$out_name" 2>/dev/null || true
-            nft add rule $family $table_name forward udp sport $sel$mark_clause counter name "$out_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" input tcp dport "$sel" "${mark_clause[@]}" counter name "$in_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" input udp dport "$sel" "${mark_clause[@]}" counter name "$in_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" forward tcp dport "$sel" "${mark_clause[@]}" counter name "$in_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" forward udp dport "$sel" "${mark_clause[@]}" counter name "$in_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" input tcp dport "$sel" "${mark_clause[@]}" counter name "$in_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" input udp dport "$sel" "${mark_clause[@]}" counter name "$in_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" forward tcp dport "$sel" "${mark_clause[@]}" counter name "$in_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" forward udp dport "$sel" "${mark_clause[@]}" counter name "$in_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" output tcp sport "$sel" "${mark_clause[@]}" counter name "$out_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" output udp sport "$sel" "${mark_clause[@]}" counter name "$out_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" forward tcp sport "$sel" "${mark_clause[@]}" counter name "$out_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" forward udp sport "$sel" "${mark_clause[@]}" counter name "$out_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" output tcp sport "$sel" "${mark_clause[@]}" counter name "$out_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" output udp sport "$sel" "${mark_clause[@]}" counter name "$out_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" forward tcp sport "$sel" "${mark_clause[@]}" counter name "$out_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" forward udp sport "$sel" "${mark_clause[@]}" counter name "$out_name" 2>/dev/null || true
         else
-            nft add rule $family $table_name output tcp sport $sel$mark_clause counter name "$out_name" 2>/dev/null || true
-            nft add rule $family $table_name output udp sport $sel$mark_clause counter name "$out_name" 2>/dev/null || true
-            nft add rule $family $table_name forward tcp sport $sel$mark_clause counter name "$out_name" 2>/dev/null || true
-            nft add rule $family $table_name forward udp sport $sel$mark_clause counter name "$out_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" output tcp sport "$sel" "${mark_clause[@]}" counter name "$out_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" output udp sport "$sel" "${mark_clause[@]}" counter name "$out_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" forward tcp sport "$sel" "${mark_clause[@]}" counter name "$out_name" 2>/dev/null || true
+            nft add rule "$family" "$table_name" forward udp sport "$sel" "${mark_clause[@]}" counter name "$out_name" 2>/dev/null || true
         fi
     done < <(port_selectors "$port")
 }
@@ -1800,20 +1900,23 @@ remove_port_rules_by_pattern() {
     [ "$port" = "$VPS_PORT_ID" ] && return 0
 
     NFT_TABLE_CACHE=""
-    local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
-    local family=$(jq -r '.nftables.family' "$CONFIG_FILE")
-    local counter_key=$(get_counter_key "$port")
+    local table_name
+    table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
+    local family
+    family=$(jq -r '.nftables.family' "$CONFIG_FILE")
+    local counter_key
+    counter_key=$(get_counter_key "$port")
     local search_pattern="port_${counter_key}_"
 
     local handles=()
-    mapfile -t handles < <(nft -a list table $family $table_name 2>/dev/null | \
+    mapfile -t handles < <(nft -a list table "$family" "$table_name" 2>/dev/null | \
         grep -E "counter name \"$search_pattern" | \
         sed -n 's/.*# handle \([0-9]\+\)$/\1/p' || true)
 
     local handle
     for handle in "${handles[@]}"; do
         for chain in input output forward; do
-            if nft delete rule $family $table_name $chain handle $handle 2>/dev/null; then
+            if nft delete rule "$family" "$table_name" "$chain" handle "$handle" 2>/dev/null; then
                 break
             fi
         done
@@ -1826,23 +1929,29 @@ remove_nftables_rules() {
     [ "$port" = "$VPS_PORT_ID" ] && return 0
 
     NFT_TABLE_CACHE=""
-    local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
-    local family=$(jq -r '.nftables.family' "$CONFIG_FILE")
-    local counter_key=$(get_counter_key "$port")
-    local in_name=$(get_counter_name "$counter_key" in)
-    local out_name=$(get_counter_name "$counter_key" out)
+    local table_name
+    table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
+    local family
+    family=$(jq -r '.nftables.family' "$CONFIG_FILE")
+    local counter_key
+    counter_key=$(get_counter_key "$port")
+    local in_name
+    in_name=$(get_counter_name "$counter_key" in)
+    local out_name
+    out_name=$(get_counter_name "$counter_key" out)
 
     remove_port_rules_by_pattern "$port"
 
-    nft delete counter $family $table_name "$in_name" 2>/dev/null || true
-    nft delete counter $family $table_name "$out_name" 2>/dev/null || true
+    nft delete counter "$family" "$table_name" "$in_name" 2>/dev/null || true
+    nft delete counter "$family" "$table_name" "$out_name" 2>/dev/null || true
 }
 
 set_port_bandwidth_limit() {
     echo -e "${BLUE}设置端口带宽限制${NC}"
     echo
 
-    local active_ports=($(get_active_ports))
+    local -a active_ports
+    mapfile -t active_ports < <(get_active_ports)
 
     if ! show_port_list; then
         sleep 2
@@ -1851,6 +1960,8 @@ set_port_bandwidth_limit() {
     fi
     echo
 
+
+    local choice_input=""
     read_user_choice manage_traffic_limits "请选择要限制的端口（多端口使用逗号,分隔） [0返回,1-${#active_ports[@]}]: " choice_input || return
 
     local valid_choices=()
@@ -1877,7 +1988,7 @@ set_port_bandwidth_limit() {
     echo "为 $display_list 设置带宽限制（速率控制）:"
     echo "请输入限制值（0为无限制）（要带单位Kbps/Mbps/Gbps）:"
     echo "(多端口排序分别限制使用逗号,分隔)(只输入一个值，应用到所有端口):"
-    read -p "带宽限制: " limit_input
+    read -r -p "带宽限制: " limit_input
 
     local LIMITS=()
     parse_comma_separated_input "$limit_input" LIMITS
@@ -1893,12 +2004,12 @@ set_port_bandwidth_limit() {
     local success_count=0
     for i in "${!ports_to_limit[@]}"; do
         local port="${ports_to_limit[$i]}"
-        local limit=$(echo "${LIMITS[$i]}" | tr -d ' ')
+        local limit
+        limit=$(echo "${LIMITS[$i]}" | tr -d ' ')
 
         if [ "$limit" = "0" ] || [ -z "$limit" ]; then
             remove_tc_limit "$port"
-            update_config ".ports.\"$port\".bandwidth_limit.enabled = false |
-                .ports.\"$port\".bandwidth_limit.rate = \"unlimited\""
+            update_config --arg k "$port" --arg rate "unlimited" '.ports[$k].bandwidth_limit = {enabled: false, rate:$rate}'
             echo -e "${GREEN}$(get_port_display_name "$port") 带宽限制已移除${NC}"
             success_count=$((success_count + 1))
             continue
@@ -1911,11 +2022,11 @@ set_port_bandwidth_limit() {
             continue
         fi
 
-        local tc_limit=$(convert_bandwidth_to_tc "$limit")
+        local tc_limit
+        tc_limit=$(convert_bandwidth_to_tc "$limit")
 
         if apply_tc_limit "$port" "$tc_limit"; then
-            update_config ".ports.\"$port\".bandwidth_limit.enabled = true |
-                .ports.\"$port\".bandwidth_limit.rate = \"$limit\""
+            update_config --arg k "$port" --arg rate "$limit" '.ports[$k].bandwidth_limit = {enabled: true, rate:$rate}'
 
             echo -e "${GREEN}$(get_port_display_name "$port") 带宽限制设置成功: $limit${NC}"
         else
@@ -1951,7 +2062,8 @@ set_port_quota_limit() {
     echo -e "${BLUE}=== 设置端口流量配额 ===${NC}"
     echo
 
-    local active_ports=($(get_active_ports))
+    local -a active_ports
+    mapfile -t active_ports < <(get_active_ports)
     if ! show_port_list; then
         sleep 2
         manage_traffic_limits
@@ -1959,6 +2071,8 @@ set_port_quota_limit() {
     fi
     echo
 
+
+    local choice_input=""
     read_user_choice manage_traffic_limits "请选择要设置配额的端口（多端口使用逗号,分隔） [0返回,1-${#active_ports[@]}]: " choice_input || return
 
     local valid_choices=()
@@ -1986,7 +2100,7 @@ set_port_quota_limit() {
         echo "为 $display_list 设置流量配额（总量控制）:"
         echo "请输入配额值（0为无限制）（要带单位MB/GB/T）:"
         echo "(多端口分别配额使用逗号,分隔)(只输入一个值，应用到所有端口):"
-        read -p "流量配额(回车默认0): " quota_input
+        read -r -p "流量配额(回车默认0): " quota_input
 
         if [ -z "$quota_input" ]; then
             quota_input="0"
@@ -2021,7 +2135,8 @@ set_port_quota_limit() {
     local success_count=0
     for i in "${!ports_to_quota[@]}"; do
         local port="${ports_to_quota[$i]}"
-        local quota=$(echo "${QUOTAS[$i]}" | tr -d ' ')
+        local quota
+        quota=$(echo "${QUOTAS[$i]}" | tr -d ' ')
 
         if ! change_port_quota "$port" "${quota:-0}"; then
             echo -e "${RED}端口 $port 配额更新失败，请检查配置、nftables 和 cron${NC}"
@@ -2046,7 +2161,7 @@ manage_traffic_limits() {
     echo "4. 设置端口截止日期（到期阻断）"
     echo "0. 返回主菜单"
     echo
-    read -p "请选择操作 [0-4]: " choice
+    read -r -p "请选择操作 [0-4]: " choice
 
     case $choice in
         1) set_port_bandwidth_limit ;;
@@ -2061,8 +2176,9 @@ manage_traffic_limits() {
 change_port_billing_mode() {
     echo -e "${BLUE}=== 修改端口统计方式 ===${NC}"
     
-    local active_ports=$(jq -r '.ports | keys[]' "$CONFIG_FILE" 2>/dev/null | sort -n)
-    if [ -z "$active_ports" ]; then
+    local listed_ports
+    listed_ports=$(jq -r '.ports | keys[]' "$CONFIG_FILE" 2>/dev/null | sort -n)
+    if [ -z "$listed_ports" ]; then
         echo -e "${RED}没有正在监控的端口${NC}"
         sleep 2
         manage_traffic_limits
@@ -2072,9 +2188,11 @@ change_port_billing_mode() {
     echo -e "${YELLOW}当前监控的端口列表：${NC}"
     local port_list=()
     local idx=1
-    for port in $active_ports; do
-        local current_mode=$(jq -r ".ports.\"$port\".billing_mode // \"double\"" "$CONFIG_FILE")
-        local mode_display=$([ "$current_mode" = "double" ] && echo "双向" || echo "单向")
+    for port in $listed_ports; do
+        local current_mode
+        current_mode=$(jq -r --arg k "$port" '.ports[$k].billing_mode // "double"' "$CONFIG_FILE")
+        local mode_display
+        mode_display=$([ "$current_mode" = "double" ] && echo "双向" || echo "单向")
         echo -e "  $idx. $(get_port_display_name "$port") - 当前模式: ${BLUE}${mode_display}${NC}"
         port_list+=("$port")
         ((idx++))
@@ -2082,7 +2200,7 @@ change_port_billing_mode() {
     echo "  0. 返回上级菜单"
     echo
     
-    read -p "请选择要修改的端口 [0-$((idx-1))]: " port_choice
+    read -r -p "请选择要修改的端口 [0-$((idx-1))]: " port_choice
     
     if [ "$port_choice" = "0" ]; then
         manage_traffic_limits
@@ -2097,9 +2215,12 @@ change_port_billing_mode() {
     fi
     
     local target_port="${port_list[$((port_choice-1))]}"
-    local current_mode=$(jq -r ".ports.\"$target_port\".billing_mode // \"double\"" "$CONFIG_FILE")
-    local current_display=$([ "$current_mode" = "double" ] && echo "双向" || echo "单向")
-    local target_label=$(get_port_display_name "$target_port")
+    local current_mode
+    current_mode=$(jq -r --arg k "$target_port" '.ports[$k].billing_mode // "double"' "$CONFIG_FILE")
+    local current_display
+    current_display=$([ "$current_mode" = "double" ] && echo "双向" || echo "单向")
+    local target_label
+    target_label=$(get_port_display_name "$target_port")
 
     echo
     echo -e "$target_label 当前统计方式: ${BLUE}$current_display${NC}"
@@ -2108,7 +2229,7 @@ change_port_billing_mode() {
     echo "2. 单向流量统计"
     echo "0. 取消"
     echo
-    read -p "请选择统计模式 [0-2]: " mode_choice
+    read -r -p "请选择统计模式 [0-2]: " mode_choice
     
     local new_mode=""
     case $mode_choice in
@@ -2118,15 +2239,17 @@ change_port_billing_mode() {
         *) echo -e "${RED}无效选择${NC}"; sleep 1; change_port_billing_mode; return ;;
     esac
     
-    local new_display=$([ "$new_mode" = "double" ] && echo "双向" || echo "单向")
+    local new_display
+    new_display=$([ "$new_mode" = "double" ] && echo "双向" || echo "单向")
     
     echo
     echo -e "${YELLOW}正在应用 $new_display 模式...${NC}"
     
-    local traffic_data=($(get_nftables_counter_data "$target_port"))
+    local -a traffic_data
+    read -ra traffic_data <<< "$(get_nftables_counter_data "$target_port")"
     local saved_input=${traffic_data[0]:-0}
     local saved_output=${traffic_data[1]:-0}
-    echo -e "  读取流量: 上行=$(format_bytes $saved_input), 下行=$(format_bytes $saved_output)"
+    echo -e "  读取流量: 上行=$(format_bytes "$saved_input"), 下行=$(format_bytes "$saved_output")"
     
     remove_nftables_rules "$target_port"
     
@@ -2136,8 +2259,10 @@ change_port_billing_mode() {
     
     add_nftables_rules "$target_port"
     
-    local quota_enabled=$(jq -r ".ports.\"$target_port\".quota.enabled // false" "$CONFIG_FILE")
-    local quota_limit=$(jq -r ".ports.\"$target_port\".quota.monthly_limit // \"\"" "$CONFIG_FILE")
+    local quota_enabled
+    quota_enabled=$(jq -r --arg k "$target_port" '.ports[$k].quota.enabled // false' "$CONFIG_FILE")
+    local quota_limit
+    quota_limit=$(jq -r --arg k "$target_port" '.ports[$k].quota.monthly_limit // ""' "$CONFIG_FILE")
     if [ "$quota_enabled" = "true" ] && [ -n "$quota_limit" ] && [ "$quota_limit" != "null" ] && [ "$quota_limit" != "unlimited" ]; then
         apply_nftables_quota "$target_port" "$quota_limit"
     fi
@@ -2156,48 +2281,56 @@ apply_nftables_quota() {
     [ "$port" = "$VPS_PORT_ID" ] && return 0
 
     NFT_TABLE_CACHE=""
-    local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
-    local family=$(jq -r '.nftables.family' "$CONFIG_FILE")
-    local billing_mode=$(jq -r ".ports.\"$port\".billing_mode // \"double\"" "$CONFIG_FILE")
-    local counter_key=$(get_counter_key "$port")
-    local quota_name=$(get_quota_name "$counter_key")
+    local table_name
+    table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
+    local family
+    family=$(jq -r '.nftables.family' "$CONFIG_FILE")
+    local billing_mode
+    billing_mode=$(jq -r --arg k "$port" '.ports[$k].billing_mode // "double"' "$CONFIG_FILE")
+    local counter_key
+    counter_key=$(get_counter_key "$port")
+    local quota_name
+    quota_name=$(get_quota_name "$counter_key")
 
-    local quota_bytes=$(parse_size_to_bytes "$quota_limit")
+    local quota_bytes
+    quota_bytes=$(parse_size_to_bytes "$quota_limit")
 
     # 以当前已用量作为配额初始 offset，防止配额修改立即误阻断
-    local current_traffic=($(get_nftables_counter_data "$port"))
+    local -a current_traffic
+    read -ra current_traffic <<< "$(get_nftables_counter_data "$port")"
     local current_input=${current_traffic[0]}
     local current_output=${current_traffic[1]}
-    local current_total=$(calculate_total_traffic "$current_input" "$current_output" "$billing_mode")
+    local current_total
+    current_total=$(calculate_total_traffic "$current_input" "$current_output" "$billing_mode")
 
-    nft delete quota $family $table_name $quota_name 2>/dev/null || true
-    nft add quota $family $table_name $quota_name { over $quota_bytes bytes used $current_total bytes } 2>/dev/null || true
+    nft delete quota "$family" "$table_name" "$quota_name" 2>/dev/null || true
+    nft add quota "$family" "$table_name" "$quota_name" '{' over "$quota_bytes" bytes used "$current_total" bytes '}' 2>/dev/null || true
 
     local sel
     while read -r sel; do
         [ -z "$sel" ] && continue
         if [ "$billing_mode" = "double" ]; then
-            nft insert rule $family $table_name input tcp dport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name input udp dport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward tcp dport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward udp dport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name input tcp dport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name input udp dport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward tcp dport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward udp dport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name output tcp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name output udp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward tcp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward udp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name output tcp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name output udp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward tcp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward udp sport $sel quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" input tcp dport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" input udp dport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" forward tcp dport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" forward udp dport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" input tcp dport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" input udp dport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" forward tcp dport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" forward udp dport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" output tcp sport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" output udp sport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" forward tcp sport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" forward udp sport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" output tcp sport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" output udp sport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" forward tcp sport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" forward udp sport "$sel" quota name "$quota_name" drop 2>/dev/null || true
         else
-            nft insert rule $family $table_name output tcp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name output udp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward tcp sport $sel quota name "$quota_name" drop 2>/dev/null || true
-            nft insert rule $family $table_name forward udp sport $sel quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" output tcp sport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" output udp sport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" forward tcp sport "$sel" quota name "$quota_name" drop 2>/dev/null || true
+            nft insert rule "$family" "$table_name" forward udp sport "$sel" quota name "$quota_name" drop 2>/dev/null || true
         fi
     done < <(port_selectors "$port")
 }
@@ -2208,26 +2341,30 @@ remove_nftables_quota() {
     [ "$port" = "$VPS_PORT_ID" ] && return 0
 
     NFT_TABLE_CACHE=""
-    local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
-    local family=$(jq -r '.nftables.family' "$CONFIG_FILE")
-    local counter_key=$(get_counter_key "$port")
-    local quota_name=$(get_quota_name "$counter_key")
+    local table_name
+    table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
+    local family
+    family=$(jq -r '.nftables.family' "$CONFIG_FILE")
+    local counter_key
+    counter_key=$(get_counter_key "$port")
+    local quota_name
+    quota_name=$(get_quota_name "$counter_key")
 
     local handles=()
-    mapfile -t handles < <(nft -a list table $family $table_name 2>/dev/null | \
+    mapfile -t handles < <(nft -a list table "$family" "$table_name" 2>/dev/null | \
         grep "quota name \"$quota_name\"" | \
         sed -n 's/.*# handle \([0-9]\+\)$/\1/p' || true)
 
     local handle
     for handle in "${handles[@]}"; do
         for chain in input output forward; do
-            if nft delete rule $family $table_name $chain handle $handle 2>/dev/null; then
+            if nft delete rule "$family" "$table_name" "$chain" handle "$handle" 2>/dev/null; then
                 break
             fi
         done
     done
 
-    nft delete quota $family $table_name "$quota_name" 2>/dev/null || true
+    nft delete quota "$family" "$table_name" "$quota_name" 2>/dev/null || true
 }
 
 validate_expiry_date() {
@@ -2246,7 +2383,8 @@ set_port_expiry_date() {
     echo -e "${BLUE}=== 设置端口截止日期 ===${NC}"
     echo
 
-    local active_ports=($(get_active_ports))
+    local -a active_ports
+    mapfile -t active_ports < <(get_active_ports)
     if ! show_port_list; then
         sleep 2
         manage_traffic_limits
@@ -2254,6 +2392,8 @@ set_port_expiry_date() {
     fi
     echo
 
+
+    local choice_input=""
     read_user_choice manage_traffic_limits "请选择要设置截止日期的端口（多端口使用逗号,分隔） [0返回,1-${#active_ports[@]}]: " choice_input || return
 
     local valid_choices=()
@@ -2285,7 +2425,7 @@ set_port_expiry_date() {
     while true; do
         echo "为 $display_list 设置截止日期 (格式: YYYY-MM-DD，输入 0 取消截止限制):"
         echo "(多端口分别设置请用逗号,分隔；输入单个值将应用到所有选择的端口):"
-        read -p "截止日期: " expiry_input
+        read -r -p "截止日期: " expiry_input
 
         if [ -z "$expiry_input" ]; then
             echo -e "${YELLOW}输入不能为空，请输入日期或 0${NC}"
@@ -2319,12 +2459,12 @@ set_port_expiry_date() {
         local expiry_val="${EXPIRIES[$i]}"
 
         if [ "$expiry_val" = "0" ]; then
-            update_config "del(.ports.\"$port\".expiry)"
+            update_config --arg k "$port" 'del(.ports[$k].expiry)'
             remove_expiry_block "$port"
             echo -e "${GREEN}$(get_port_display_name "$port") 已取消截止日期限制${NC}"
             log_notification "$(get_port_display_name "$port") 已取消截止日期限制"
         else
-            update_config ".ports.\"$port\".expiry = {\"expire_date\": \"$expiry_val\"}"
+            update_config --arg k "$port" --arg date "$expiry_val" '.ports[$k].expiry = {expire_date:$date}'
             check_and_apply_expiry "$port"
             echo -e "${GREEN}$(get_port_display_name "$port") 截止日期设置成功: $expiry_val${NC}"
             log_notification "$(get_port_display_name "$port") 截止日期设置为 $expiry_val"
@@ -2340,23 +2480,27 @@ apply_expiry_block() {
     [ "$port" = "$VPS_PORT_ID" ] && return 0
 
     NFT_TABLE_CACHE=""
-    local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
-    local family=$(jq -r '.nftables.family' "$CONFIG_FILE")
-    local counter_key=$(get_counter_key "$port")
-    local expiry_comment=$(get_expiry_name "$counter_key")
+    local table_name
+    table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
+    local family
+    family=$(jq -r '.nftables.family' "$CONFIG_FILE")
+    local counter_key
+    counter_key=$(get_counter_key "$port")
+    local expiry_comment
+    expiry_comment=$(get_expiry_name "$counter_key")
 
     remove_expiry_block "$port"
 
     while IFS= read -r sel; do
         [ -z "$sel" ] && continue
-        nft insert rule $family $table_name input tcp dport $sel drop comment "$expiry_comment" 2>/dev/null || true
-        nft insert rule $family $table_name input udp dport $sel drop comment "$expiry_comment" 2>/dev/null || true
-        nft insert rule $family $table_name forward tcp dport $sel drop comment "$expiry_comment" 2>/dev/null || true
-        nft insert rule $family $table_name forward udp dport $sel drop comment "$expiry_comment" 2>/dev/null || true
-        nft insert rule $family $table_name output tcp sport $sel drop comment "$expiry_comment" 2>/dev/null || true
-        nft insert rule $family $table_name output udp sport $sel drop comment "$expiry_comment" 2>/dev/null || true
-        nft insert rule $family $table_name forward tcp sport $sel drop comment "$expiry_comment" 2>/dev/null || true
-        nft insert rule $family $table_name forward udp sport $sel drop comment "$expiry_comment" 2>/dev/null || true
+        nft insert rule "$family" "$table_name" input tcp dport "$sel" drop comment "$expiry_comment" 2>/dev/null || true
+        nft insert rule "$family" "$table_name" input udp dport "$sel" drop comment "$expiry_comment" 2>/dev/null || true
+        nft insert rule "$family" "$table_name" forward tcp dport "$sel" drop comment "$expiry_comment" 2>/dev/null || true
+        nft insert rule "$family" "$table_name" forward udp dport "$sel" drop comment "$expiry_comment" 2>/dev/null || true
+        nft insert rule "$family" "$table_name" output tcp sport "$sel" drop comment "$expiry_comment" 2>/dev/null || true
+        nft insert rule "$family" "$table_name" output udp sport "$sel" drop comment "$expiry_comment" 2>/dev/null || true
+        nft insert rule "$family" "$table_name" forward tcp sport "$sel" drop comment "$expiry_comment" 2>/dev/null || true
+        nft insert rule "$family" "$table_name" forward udp sport "$sel" drop comment "$expiry_comment" 2>/dev/null || true
     done < <(port_selectors "$port")
 }
 
@@ -2365,19 +2509,23 @@ remove_expiry_block() {
     [ "$port" = "$VPS_PORT_ID" ] && return 0
 
     NFT_TABLE_CACHE=""
-    local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
-    local family=$(jq -r '.nftables.family' "$CONFIG_FILE")
-    local counter_key=$(get_counter_key "$port")
-    local expiry_comment=$(get_expiry_name "$counter_key")
+    local table_name
+    table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
+    local family
+    family=$(jq -r '.nftables.family' "$CONFIG_FILE")
+    local counter_key
+    counter_key=$(get_counter_key "$port")
+    local expiry_comment
+    expiry_comment=$(get_expiry_name "$counter_key")
 
     local handles=()
-    mapfile -t handles < <(nft -a list table $family $table_name 2>/dev/null | \
+    mapfile -t handles < <(nft -a list table "$family" "$table_name" 2>/dev/null | \
         grep "comment \"$expiry_comment\"" | \
         sed -n 's/.*# handle \([0-9]\+\)$/\1/p' || true)
 
     for handle in "${handles[@]}"; do
         for chain in input output forward; do
-            if nft delete rule $family $table_name $chain handle $handle 2>/dev/null; then
+            if nft delete rule "$family" "$table_name" "$chain" handle "$handle" 2>/dev/null; then
                 break
             fi
         done
@@ -2388,7 +2536,8 @@ check_and_apply_expiry() {
     local port=$1
     [ "$port" = "$VPS_PORT_ID" ] && return 0
 
-    local expire_date=$(jq -r ".ports.\"$port\".expiry.expire_date // empty" "$CONFIG_FILE" 2>/dev/null)
+    local expire_date
+    expire_date=$(jq -r --arg k "$port" '.ports[$k].expiry.expire_date // empty' "$CONFIG_FILE" 2>/dev/null)
     if [ -z "$expire_date" ] || [ "$expire_date" = "null" ]; then
         remove_expiry_block "$port"
         return 0
@@ -2396,15 +2545,19 @@ check_and_apply_expiry() {
 
     local today_bj
     today_bj=$(get_beijing_time '+%Y-%m-%d')
-    local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
-    local family=$(jq -r '.nftables.family' "$CONFIG_FILE")
-    local counter_key=$(get_counter_key "$port")
-    local expiry_comment=$(get_expiry_name "$counter_key")
+    local table_name
+    table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
+    local family
+    family=$(jq -r '.nftables.family' "$CONFIG_FILE")
+    local counter_key
+    counter_key=$(get_counter_key "$port")
+    local expiry_comment
+    expiry_comment=$(get_expiry_name "$counter_key")
 
     # 避免 grep -q 早退触发 nft SIGPIPE (pipefail 退出码 141)
     local is_blocked=false
     local block_count
-    block_count=$(nft list table $family $table_name 2>/dev/null | grep -c "comment \"$expiry_comment\"" || true)
+    block_count=$(nft list table "$family" "$table_name" 2>/dev/null | grep -c "comment \"$expiry_comment\"" || true)
     if [ "${block_count:-0}" -gt 0 ]; then
         is_blocked=true
     fi
@@ -2424,31 +2577,37 @@ check_and_apply_expiry() {
 }
 
 check_all_expiry() {
-    local active_ports=($(get_monitored_ports))
+    local -a active_ports
+    mapfile -t active_ports < <(get_monitored_ports)
     for port in "${active_ports[@]}"; do
         check_and_apply_expiry "$port"
     done
 }
 
 list_shaping_interfaces() {
-    ls /sys/class/net | grep -v -E "^(lo|ifb|docker0|br-.*|veth.*|virbr.*|wg.*|tun.*|tap.*)$"
+    printf '%s\n' /sys/class/net/* | cut -d/ -f5 | grep -v -E "^(lo|ifb|docker0|br-.*|veth.*|virbr.*|wg.*|tun.*|tap.*)$"
 }
 
 get_vps_tc_ceiling() {
-    local enabled=$(jq -r ".ports.\"$VPS_PORT_ID\".bandwidth_limit.enabled // false" "$CONFIG_FILE")
-    local rate=$(jq -r ".ports.\"$VPS_PORT_ID\".bandwidth_limit.rate // \"unlimited\"" "$CONFIG_FILE")
+    local enabled
+    enabled=$(jq -r --arg k "$VPS_PORT_ID" '.ports[$k].bandwidth_limit.enabled // false' "$CONFIG_FILE")
+    local rate
+    rate=$(jq -r --arg k "$VPS_PORT_ID" '.ports[$k].bandwidth_limit.rate // "unlimited"' "$CONFIG_FILE")
     if [ "$enabled" = "true" ] && [ "$rate" != "unlimited" ]; then
-        local tc_rate=$(convert_bandwidth_to_tc "$rate")
+        local tc_rate
+        tc_rate=$(convert_bandwidth_to_tc "$rate")
         if [ -n "$tc_rate" ]; then
-            echo "$(calculate_effective_rate_kbps $(parse_tc_rate_to_kbps "$tc_rate"))kbit"
+            echo "$(calculate_effective_rate_kbps "$(parse_tc_rate_to_kbps "$tc_rate")")kbit"
         fi
     fi
 }
 
 # default 类 0x30 与端口 48 同号；端口 48 存在时不创建 1:30 避免冲突
 vps_default_class_in_use() {
-    local enabled=$(jq -r '.ports."48".bandwidth_limit.enabled // false' "$CONFIG_FILE" 2>/dev/null || echo false)
-    local rate=$(jq -r '.ports."48".bandwidth_limit.rate // "unlimited"' "$CONFIG_FILE" 2>/dev/null || echo unlimited)
+    local enabled
+    enabled=$(jq -r '.ports."48".bandwidth_limit.enabled // false' "$CONFIG_FILE" 2>/dev/null || echo false)
+    local rate
+    rate=$(jq -r '.ports."48".bandwidth_limit.rate // "unlimited"' "$CONFIG_FILE" 2>/dev/null || echo unlimited)
     [ "$enabled" = "true" ] && [ "$rate" != "unlimited" ]
 }
 
@@ -2456,26 +2615,28 @@ vps_default_class_in_use() {
 apply_vps_tc_limit() {
     local total_limit=$1
 
-    local raw_rate_kbps=$(parse_tc_rate_to_kbps "$total_limit")
-    local effective_rate_kbps=$(calculate_effective_rate_kbps "$raw_rate_kbps")
+    local raw_rate_kbps
+    raw_rate_kbps=$(parse_tc_rate_to_kbps "$total_limit")
+    local effective_rate_kbps
+    effective_rate_kbps=$(calculate_effective_rate_kbps "$raw_rate_kbps")
     local effective_limit="${effective_rate_kbps}kbit"
 
     local dev
     local ok_count=0
     for dev in $(list_shaping_interfaces); do
-        if ! tc qdisc show dev $dev 2>/dev/null | grep -q "qdisc htb 1:"; then
-            tc qdisc replace dev $dev root handle 1: htb default 30 2>/dev/null || true
+        if ! tc qdisc show dev "$dev" 2>/dev/null | grep "qdisc htb 1:" >/dev/null; then
+            tc qdisc replace dev "$dev" root handle 1: htb default 30 2>/dev/null || true
         fi
-        if tc class replace dev $dev parent 1: classid 1:1 htb rate $effective_limit ceil $effective_limit 2>/dev/null; then
+        if tc class replace dev "$dev" parent 1: classid 1:1 htb rate "$effective_limit" ceil "$effective_limit" 2>/dev/null; then
             ok_count=$((ok_count + 1))
         else
             log_notification "整机限速：压父类失败 (网卡 $dev)"
         fi
         if ! vps_default_class_in_use; then
-            if ! tc class show dev $dev 2>/dev/null | grep -q "class htb 1:30"; then
-                tc class add dev $dev parent 1:1 classid 1:30 htb rate $effective_limit ceil $effective_limit 2>/dev/null || true
+            if ! tc class show dev "$dev" 2>/dev/null | grep "class htb 1:30" >/dev/null; then
+                tc class add dev "$dev" parent 1:1 classid 1:30 htb rate "$effective_limit" ceil "$effective_limit" 2>/dev/null || true
             else
-                tc class change dev $dev parent 1:1 classid 1:30 htb rate $effective_limit ceil $effective_limit 2>/dev/null || true
+                tc class change dev "$dev" parent 1:1 classid 1:30 htb rate "$effective_limit" ceil "$effective_limit" 2>/dev/null || true
             fi
         fi
     done
@@ -2487,28 +2648,28 @@ apply_vps_tc_limit() {
         ip link set ifb0 up 2>/dev/null || true
     fi
     # ifb 为 NOARP 设备，operstate 恒为 UNKNOWN，仅检测 UP flag
-    if ! ip link show ifb0 2>/dev/null | grep -q "<.*UP.*>"; then
+    if ! ip link show ifb0 2>/dev/null | grep "<.*UP.*>" >/dev/null; then
         log_notification "ifb0 创建失败，整机入向限速未生效"
         return 0
     fi
 
     for dev in $(list_shaping_interfaces); do
-        if ! tc qdisc show dev $dev 2>/dev/null | grep -q "^qdisc ingress"; then
-            tc qdisc add dev $dev handle ffff: ingress 2>/dev/null || true
+        if ! tc qdisc show dev "$dev" 2>/dev/null | grep "^qdisc ingress" >/dev/null; then
+            tc qdisc add dev "$dev" handle ffff: ingress 2>/dev/null || true
         fi
         # 重定向规则只装一次，避免规则叠加
-        if ! tc filter show dev $dev parent ffff: 2>/dev/null | grep -q "mirred.*ifb0"; then
-            tc filter add dev $dev parent ffff: protocol ip u32 match u32 0 0 \
+        if ! tc filter show dev "$dev" parent ffff: 2>/dev/null | grep "mirred.*ifb0" >/dev/null; then
+            tc filter add dev "$dev" parent ffff: protocol ip u32 match u32 0 0 \
                 action mirred egress redirect dev ifb0 2>/dev/null || true
-            tc filter add dev $dev parent ffff: protocol ipv6 u32 match u32 0 0 \
+            tc filter add dev "$dev" parent ffff: protocol ipv6 u32 match u32 0 0 \
                 action mirred egress redirect dev ifb0 2>/dev/null || true
         fi
     done
 
-    if ! tc qdisc show dev ifb0 2>/dev/null | grep -q "qdisc htb 1:"; then
+    if ! tc qdisc show dev ifb0 2>/dev/null | grep "qdisc htb 1:" >/dev/null; then
         tc qdisc add dev ifb0 root handle 1: htb default 1 2>/dev/null || true
     fi
-    tc class replace dev ifb0 parent 1: classid 1:1 htb rate $effective_limit ceil $effective_limit 2>/dev/null || true
+    tc class replace dev ifb0 parent 1: classid 1:1 htb rate "$effective_limit" ceil "$effective_limit" 2>/dev/null || true
     return 0
 }
 
@@ -2519,9 +2680,9 @@ remove_vps_tc_limit() {
     vps_default_class_in_use && default_busy=true
 
     for dev in $(list_shaping_interfaces); do
-        tc class replace dev $dev parent 1: classid 1:1 htb rate 100gbit 2>/dev/null || true
+        tc class replace dev "$dev" parent 1: classid 1:1 htb rate 100gbit 2>/dev/null || true
         if [ "$default_busy" = "false" ]; then
-            tc class change dev $dev parent 1:1 classid 1:30 htb rate 100gbit ceil 100gbit 2>/dev/null || true
+            tc class change dev "$dev" parent 1:1 classid 1:30 htb rate 100gbit ceil 100gbit 2>/dev/null || true
         fi
     done
     if ip link show ifb0 >/dev/null 2>&1; then
@@ -2531,7 +2692,7 @@ remove_vps_tc_limit() {
     if [ "$default_busy" = "false" ]; then
         local port_classes=0
         for dev in $(list_shaping_interfaces); do
-            port_classes=$((port_classes + $(tc class show dev $dev 2>/dev/null | grep "parent 1:1" | grep -vc "class htb 1:30 " || true)))
+            port_classes=$((port_classes + $(tc class show dev "$dev" 2>/dev/null | grep "parent 1:1" | grep -vc "class htb 1:30 " || true)))
         done
         local ifb_classes=0
         if ip link show ifb0 >/dev/null 2>&1; then
@@ -2539,8 +2700,8 @@ remove_vps_tc_limit() {
         fi
         if [ "$port_classes" -eq 0 ] && [ "$ifb_classes" -eq 0 ]; then
             for dev in $(list_shaping_interfaces); do
-                tc qdisc del dev $dev root 2>/dev/null || true
-                tc qdisc del dev $dev ingress 2>/dev/null || true
+                tc qdisc del dev "$dev" root 2>/dev/null || true
+                tc qdisc del dev "$dev" ingress 2>/dev/null || true
             done
             if ip link show ifb0 >/dev/null 2>&1; then
                 tc qdisc del dev ifb0 root 2>/dev/null || true
@@ -2563,33 +2724,39 @@ apply_tc_limit() {
 
     # 已有根 qdisc 时 add 静默失败，已有 htb 时 replace 无法生效，须先探测再建
     local root_rate="100gbit"
-    local vps_ceiling=$(get_vps_tc_ceiling)
+    local vps_ceiling
+    vps_ceiling=$(get_vps_tc_ceiling)
     [ -n "$vps_ceiling" ] && root_rate="$vps_ceiling"
 
     local dev
     for dev in $(list_shaping_interfaces); do
-        if ! tc qdisc show dev $dev 2>/dev/null | grep -q "qdisc htb 1:"; then
-            tc qdisc replace dev $dev root handle 1: htb default 30 2>/dev/null || true
+        if ! tc qdisc show dev "$dev" 2>/dev/null | grep "qdisc htb 1:" >/dev/null; then
+            tc qdisc replace dev "$dev" root handle 1: htb default 30 2>/dev/null || true
         fi
-        tc class replace dev $dev parent 1: classid 1:1 htb rate $root_rate 2>/dev/null || true
+        tc class replace dev "$dev" parent 1: classid 1:1 htb rate "$root_rate" 2>/dev/null || true
     done
 
-    local class_id=$(generate_tc_class_id "$port")
+    local class_id
+    class_id=$(generate_tc_class_id "$port")
     # 变更限速档位须先拆后建，避免 class 被引用导致删除失败
     remove_egress_filters "$port"
 
-    local raw_rate_kbps=$(parse_tc_rate_to_kbps "$total_limit")
-    local effective_rate_kbps=$(calculate_effective_rate_kbps "$raw_rate_kbps")
+    local raw_rate_kbps
+    raw_rate_kbps=$(parse_tc_rate_to_kbps "$total_limit")
+    local effective_rate_kbps
+    effective_rate_kbps=$(calculate_effective_rate_kbps "$raw_rate_kbps")
     local effective_limit="${effective_rate_kbps}kbit"
-    local burst_bytes=$(calculate_tc_burst "$effective_rate_kbps")
-    local burst_size=$(format_tc_burst "$burst_bytes")
+    local burst_bytes
+    burst_bytes=$(calculate_tc_burst "$effective_rate_kbps")
+    local burst_size
+    burst_size=$(format_tc_burst "$burst_bytes")
 
     local ok_count=0
     for dev in $(list_shaping_interfaces); do
-        tc qdisc del dev $dev parent $class_id 2>/dev/null || true
-        tc class del dev $dev classid $class_id 2>/dev/null || true
-        if tc class add dev $dev parent 1:1 classid $class_id htb rate $effective_limit ceil $effective_limit burst $burst_size 2>/dev/null; then
-            attach_leaf_qdisc $dev "$class_id" "$effective_rate_kbps"
+        tc qdisc del dev "$dev" parent "$class_id" 2>/dev/null || true
+        tc class del dev "$dev" classid "$class_id" 2>/dev/null || true
+        if tc class add dev "$dev" parent 1:1 classid "$class_id" htb rate "$effective_limit" ceil "$effective_limit" burst "$burst_size" 2>/dev/null; then
+            attach_leaf_qdisc "$dev" "$class_id" "$effective_rate_kbps"
             add_egress_filters "$dev" "$port" "$class_id"
             ok_count=$((ok_count + 1))
         else
@@ -2612,27 +2779,28 @@ add_egress_filters() {
     while read -r sel; do
         [ -z "$sel" ] && continue
         if is_port_range "$sel"; then
-            local mark_id=$(generate_port_range_mark "$sel")
-            tc filter add dev $dev protocol ip parent 1:0 prio 1 handle $mark_id fw flowid $class_id 2>/dev/null || true
-            tc filter add dev $dev protocol ipv6 parent 1:0 prio 2 handle $mark_id fw flowid $class_id 2>/dev/null || true
+            local mark_id
+            mark_id=$(generate_port_range_mark "$sel")
+            tc filter add dev "$dev" protocol ip parent 1:0 prio 1 handle "$mark_id" fw flowid "$class_id" 2>/dev/null || true
+            tc filter add dev "$dev" protocol ipv6 parent 1:0 prio 2 handle "$mark_id" fw flowid "$class_id" 2>/dev/null || true
         else
             local filter_prio=$((sel % 1000 + 1))
-            tc filter add dev $dev protocol ip parent 1:0 prio $filter_prio u32 \
-                match ip protocol 6 0xff match ip sport $sel 0xffff flowid $class_id 2>/dev/null || true
-            tc filter add dev $dev protocol ip parent 1:0 prio $filter_prio u32 \
-                match ip protocol 6 0xff match ip dport $sel 0xffff flowid $class_id 2>/dev/null || true
-            tc filter add dev $dev protocol ip parent 1:0 prio $((filter_prio + 1000)) u32 \
-                match ip protocol 17 0xff match ip sport $sel 0xffff flowid $class_id 2>/dev/null || true
-            tc filter add dev $dev protocol ip parent 1:0 prio $((filter_prio + 1000)) u32 \
-                match ip protocol 17 0xff match ip dport $sel 0xffff flowid $class_id 2>/dev/null || true
-            tc filter add dev $dev protocol ipv6 parent 1:0 prio $((filter_prio + 2000)) u32 \
-                match u8 6 0xff at 6 match u16 $sel 0xffff at 40 flowid $class_id 2>/dev/null || true
-            tc filter add dev $dev protocol ipv6 parent 1:0 prio $((filter_prio + 2000)) u32 \
-                match u8 6 0xff at 6 match u16 $sel 0xffff at 42 flowid $class_id 2>/dev/null || true
-            tc filter add dev $dev protocol ipv6 parent 1:0 prio $((filter_prio + 3000)) u32 \
-                match u8 17 0xff at 6 match u16 $sel 0xffff at 40 flowid $class_id 2>/dev/null || true
-            tc filter add dev $dev protocol ipv6 parent 1:0 prio $((filter_prio + 3000)) u32 \
-                match u8 17 0xff at 6 match u16 $sel 0xffff at 42 flowid $class_id 2>/dev/null || true
+            tc filter add dev "$dev" protocol ip parent 1:0 prio $filter_prio u32 \
+                match ip protocol 6 0xff match ip sport "$sel" 0xffff flowid "$class_id" 2>/dev/null || true
+            tc filter add dev "$dev" protocol ip parent 1:0 prio $filter_prio u32 \
+                match ip protocol 6 0xff match ip dport "$sel" 0xffff flowid "$class_id" 2>/dev/null || true
+            tc filter add dev "$dev" protocol ip parent 1:0 prio $((filter_prio + 1000)) u32 \
+                match ip protocol 17 0xff match ip sport "$sel" 0xffff flowid "$class_id" 2>/dev/null || true
+            tc filter add dev "$dev" protocol ip parent 1:0 prio $((filter_prio + 1000)) u32 \
+                match ip protocol 17 0xff match ip dport "$sel" 0xffff flowid "$class_id" 2>/dev/null || true
+            tc filter add dev "$dev" protocol ipv6 parent 1:0 prio $((filter_prio + 2000)) u32 \
+                match u8 6 0xff at 6 match u16 "$sel" 0xffff at 40 flowid "$class_id" 2>/dev/null || true
+            tc filter add dev "$dev" protocol ipv6 parent 1:0 prio $((filter_prio + 2000)) u32 \
+                match u8 6 0xff at 6 match u16 "$sel" 0xffff at 42 flowid "$class_id" 2>/dev/null || true
+            tc filter add dev "$dev" protocol ipv6 parent 1:0 prio $((filter_prio + 3000)) u32 \
+                match u8 17 0xff at 6 match u16 "$sel" 0xffff at 40 flowid "$class_id" 2>/dev/null || true
+            tc filter add dev "$dev" protocol ipv6 parent 1:0 prio $((filter_prio + 3000)) u32 \
+                match u8 17 0xff at 6 match u16 "$sel" 0xffff at 42 flowid "$class_id" 2>/dev/null || true
         fi
     done < <(port_selectors "$port")
 }
@@ -2646,30 +2814,32 @@ remove_egress_filters() {
         while read -r sel; do
             [ -z "$sel" ] && continue
             if is_port_range "$sel"; then
-                local mark_id=$(generate_port_range_mark "$sel")
-                local mark_hex=$(printf '0x%x' "$mark_id")
-                tc filter del dev $dev protocol ip parent 1:0 prio 1 handle $mark_hex fw 2>/dev/null || true
-                tc filter del dev $dev protocol ip parent 1:0 prio 1 handle $mark_id fw 2>/dev/null || true
-                tc filter del dev $dev protocol ipv6 parent 1:0 prio 2 handle $mark_hex fw 2>/dev/null || true
-                tc filter del dev $dev protocol ipv6 parent 1:0 prio 2 handle $mark_id fw 2>/dev/null || true
+                local mark_id
+                mark_id=$(generate_port_range_mark "$sel")
+                local mark_hex
+                mark_hex=$(printf '0x%x' "$mark_id")
+                tc filter del dev "$dev" protocol ip parent 1:0 prio 1 handle "$mark_hex" fw 2>/dev/null || true
+                tc filter del dev "$dev" protocol ip parent 1:0 prio 1 handle "$mark_id" fw 2>/dev/null || true
+                tc filter del dev "$dev" protocol ipv6 parent 1:0 prio 2 handle "$mark_hex" fw 2>/dev/null || true
+                tc filter del dev "$dev" protocol ipv6 parent 1:0 prio 2 handle "$mark_id" fw 2>/dev/null || true
             else
                 local filter_prio=$((sel % 1000 + 1))
-                tc filter del dev $dev protocol ip parent 1:0 prio $filter_prio u32 \
-                    match ip protocol 6 0xff match ip sport $sel 0xffff 2>/dev/null || true
-                tc filter del dev $dev protocol ip parent 1:0 prio $filter_prio u32 \
-                    match ip protocol 6 0xff match ip dport $sel 0xffff 2>/dev/null || true
-                tc filter del dev $dev protocol ip parent 1:0 prio $((filter_prio + 1000)) u32 \
-                    match ip protocol 17 0xff match ip sport $sel 0xffff 2>/dev/null || true
-                tc filter del dev $dev protocol ip parent 1:0 prio $((filter_prio + 1000)) u32 \
-                    match ip protocol 17 0xff match ip dport $sel 0xffff 2>/dev/null || true
-                tc filter del dev $dev protocol ipv6 parent 1:0 prio $((filter_prio + 2000)) u32 \
-                    match u8 6 0xff at 6 match u16 $sel 0xffff at 40 2>/dev/null || true
-                tc filter del dev $dev protocol ipv6 parent 1:0 prio $((filter_prio + 2000)) u32 \
-                    match u8 6 0xff at 6 match u16 $sel 0xffff at 42 2>/dev/null || true
-                tc filter del dev $dev protocol ipv6 parent 1:0 prio $((filter_prio + 3000)) u32 \
-                    match u8 17 0xff at 6 match u16 $sel 0xffff at 40 2>/dev/null || true
-                tc filter del dev $dev protocol ipv6 parent 1:0 prio $((filter_prio + 3000)) u32 \
-                    match u8 17 0xff at 6 match u16 $sel 0xffff at 42 2>/dev/null || true
+                tc filter del dev "$dev" protocol ip parent 1:0 prio $filter_prio u32 \
+                    match ip protocol 6 0xff match ip sport "$sel" 0xffff 2>/dev/null || true
+                tc filter del dev "$dev" protocol ip parent 1:0 prio $filter_prio u32 \
+                    match ip protocol 6 0xff match ip dport "$sel" 0xffff 2>/dev/null || true
+                tc filter del dev "$dev" protocol ip parent 1:0 prio $((filter_prio + 1000)) u32 \
+                    match ip protocol 17 0xff match ip sport "$sel" 0xffff 2>/dev/null || true
+                tc filter del dev "$dev" protocol ip parent 1:0 prio $((filter_prio + 1000)) u32 \
+                    match ip protocol 17 0xff match ip dport "$sel" 0xffff 2>/dev/null || true
+                tc filter del dev "$dev" protocol ipv6 parent 1:0 prio $((filter_prio + 2000)) u32 \
+                    match u8 6 0xff at 6 match u16 "$sel" 0xffff at 40 2>/dev/null || true
+                tc filter del dev "$dev" protocol ipv6 parent 1:0 prio $((filter_prio + 2000)) u32 \
+                    match u8 6 0xff at 6 match u16 "$sel" 0xffff at 42 2>/dev/null || true
+                tc filter del dev "$dev" protocol ipv6 parent 1:0 prio $((filter_prio + 3000)) u32 \
+                    match u8 17 0xff at 6 match u16 "$sel" 0xffff at 40 2>/dev/null || true
+                tc filter del dev "$dev" protocol ipv6 parent 1:0 prio $((filter_prio + 3000)) u32 \
+                    match u8 17 0xff at 6 match u16 "$sel" 0xffff at 42 2>/dev/null || true
             fi
         done < <(port_selectors "$port")
     done
@@ -2710,7 +2880,7 @@ apply_ingress_shaping() {
         ip link set ifb0 up 2>/dev/null || true
     fi
     # ifb 为 NOARP 设备，operstate 恒为 UNKNOWN，仅检测 UP flag
-    if ! ip link show ifb0 2>/dev/null | grep -q "<.*UP.*>"; then
+    if ! ip link show ifb0 2>/dev/null | grep "<.*UP.*>" >/dev/null; then
         log_notification "ifb0 创建失败，端口 $port 入向限速未生效"
         return 1
     fi
@@ -2718,37 +2888,43 @@ apply_ingress_shaping() {
     # 所有非 lo 网卡挂 ingress；qdisc show 判据须过滤 ingress 行
     local dev
     for dev in $(list_shaping_interfaces); do
-        if ! tc qdisc show dev $dev 2>/dev/null | grep -q "^qdisc ingress"; then
-            tc qdisc add dev $dev handle ffff: ingress 2>/dev/null || true
+        if ! tc qdisc show dev "$dev" 2>/dev/null | grep "^qdisc ingress" >/dev/null; then
+            tc qdisc add dev "$dev" handle ffff: ingress 2>/dev/null || true
         fi
         # 重定向规则只装一次，避免规则叠加
-        if ! tc filter show dev $dev parent ffff: 2>/dev/null | grep -q "mirred.*ifb0"; then
-            tc filter add dev $dev parent ffff: protocol ip u32 match u32 0 0 \
+        if ! tc filter show dev "$dev" parent ffff: 2>/dev/null | grep "mirred.*ifb0" >/dev/null; then
+            tc filter add dev "$dev" parent ffff: protocol ip u32 match u32 0 0 \
                 action mirred egress redirect dev ifb0 2>/dev/null || true
-            tc filter add dev $dev parent ffff: protocol ipv6 u32 match u32 0 0 \
+            tc filter add dev "$dev" parent ffff: protocol ipv6 u32 match u32 0 0 \
                 action mirred egress redirect dev ifb0 2>/dev/null || true
         fi
     done
 
-    if ! tc qdisc show dev ifb0 2>/dev/null | grep -q "qdisc htb 1:"; then
+    if ! tc qdisc show dev ifb0 2>/dev/null | grep "qdisc htb 1:" >/dev/null; then
         tc qdisc add dev ifb0 root handle 1: htb default 1 2>/dev/null || true
     fi
     local ifb_root_rate="100gbit"
-    local vps_ceiling=$(get_vps_tc_ceiling)
+    local vps_ceiling
+    vps_ceiling=$(get_vps_tc_ceiling)
     [ -n "$vps_ceiling" ] && ifb_root_rate="$vps_ceiling"
-    tc class replace dev ifb0 parent 1: classid 1:1 htb rate $ifb_root_rate 2>/dev/null || true
+    tc class replace dev ifb0 parent 1: classid 1:1 htb rate "$ifb_root_rate" 2>/dev/null || true
 
-    local class_id=$(generate_tc_class_id "$port")
+    local class_id
+    class_id=$(generate_tc_class_id "$port")
     # 拆除须按 filter -> leaf -> class 顺序，防 class 被引用报错
     remove_ingress_filters "$port"
-    tc qdisc del dev ifb0 parent $class_id 2>/dev/null || true
-    tc class del dev ifb0 classid $class_id 2>/dev/null || true
-    local raw_rate_kbps=$(parse_tc_rate_to_kbps "$total_limit")
-    local effective_rate_kbps=$(calculate_effective_rate_kbps "$raw_rate_kbps")
+    tc qdisc del dev ifb0 parent "$class_id" 2>/dev/null || true
+    tc class del dev ifb0 classid "$class_id" 2>/dev/null || true
+    local raw_rate_kbps
+    raw_rate_kbps=$(parse_tc_rate_to_kbps "$total_limit")
+    local effective_rate_kbps
+    effective_rate_kbps=$(calculate_effective_rate_kbps "$raw_rate_kbps")
     local effective_limit="${effective_rate_kbps}kbit"
-    local burst_bytes=$(calculate_tc_burst "$effective_rate_kbps")
-    local burst_size=$(format_tc_burst "$burst_bytes")
-    if ! tc class add dev ifb0 parent 1:1 classid $class_id htb rate $effective_limit ceil $effective_limit burst $burst_size 2>/dev/null; then
+    local burst_bytes
+    burst_bytes=$(calculate_tc_burst "$effective_rate_kbps")
+    local burst_size
+    burst_size=$(format_tc_burst "$burst_bytes")
+    if ! tc class add dev ifb0 parent 1:1 classid "$class_id" htb rate "$effective_limit" ceil "$effective_limit" burst "$burst_size" 2>/dev/null; then
         log_notification "创建入向限速类 $class_id 失败 (端口 $port)"
         return 1
     fi
@@ -2758,27 +2934,28 @@ apply_ingress_shaping() {
     while read -r sel; do
         [ -z "$sel" ] && continue
         if is_port_range "$sel"; then
-            local mark_id=$(generate_port_range_mark "$sel")
-            tc filter add dev ifb0 protocol ip parent 1:0 prio 1 handle $mark_id fw flowid $class_id 2>/dev/null || true
-            tc filter add dev ifb0 protocol ipv6 parent 1:0 prio 2 handle $mark_id fw flowid $class_id 2>/dev/null || true
+            local mark_id
+            mark_id=$(generate_port_range_mark "$sel")
+            tc filter add dev ifb0 protocol ip parent 1:0 prio 1 handle "$mark_id" fw flowid "$class_id" 2>/dev/null || true
+            tc filter add dev ifb0 protocol ipv6 parent 1:0 prio 2 handle "$mark_id" fw flowid "$class_id" 2>/dev/null || true
         else
             local filter_prio=$((sel % 1000 + 1))
             tc filter add dev ifb0 protocol ip parent 1:0 prio $filter_prio u32 \
-                match ip protocol 6 0xff match ip dport $sel 0xffff flowid $class_id 2>/dev/null || true
+                match ip protocol 6 0xff match ip dport "$sel" 0xffff flowid "$class_id" 2>/dev/null || true
             tc filter add dev ifb0 protocol ip parent 1:0 prio $filter_prio u32 \
-                match ip protocol 6 0xff match ip sport $sel 0xffff flowid $class_id 2>/dev/null || true
+                match ip protocol 6 0xff match ip sport "$sel" 0xffff flowid "$class_id" 2>/dev/null || true
             tc filter add dev ifb0 protocol ip parent 1:0 prio $((filter_prio + 1000)) u32 \
-                match ip protocol 17 0xff match ip dport $sel 0xffff flowid $class_id 2>/dev/null || true
+                match ip protocol 17 0xff match ip dport "$sel" 0xffff flowid "$class_id" 2>/dev/null || true
             tc filter add dev ifb0 protocol ip parent 1:0 prio $((filter_prio + 1000)) u32 \
-                match ip protocol 17 0xff match ip sport $sel 0xffff flowid $class_id 2>/dev/null || true
+                match ip protocol 17 0xff match ip sport "$sel" 0xffff flowid "$class_id" 2>/dev/null || true
             tc filter add dev ifb0 protocol ipv6 parent 1:0 prio $((filter_prio + 2000)) u32 \
-                match u8 6 0xff at 6 match u16 $sel 0xffff at 42 flowid $class_id 2>/dev/null || true
+                match u8 6 0xff at 6 match u16 "$sel" 0xffff at 42 flowid "$class_id" 2>/dev/null || true
             tc filter add dev ifb0 protocol ipv6 parent 1:0 prio $((filter_prio + 2000)) u32 \
-                match u8 6 0xff at 6 match u16 $sel 0xffff at 40 flowid $class_id 2>/dev/null || true
+                match u8 6 0xff at 6 match u16 "$sel" 0xffff at 40 flowid "$class_id" 2>/dev/null || true
             tc filter add dev ifb0 protocol ipv6 parent 1:0 prio $((filter_prio + 3000)) u32 \
-                match u8 17 0xff at 6 match u16 $sel 0xffff at 42 flowid $class_id 2>/dev/null || true
+                match u8 17 0xff at 6 match u16 "$sel" 0xffff at 42 flowid "$class_id" 2>/dev/null || true
             tc filter add dev ifb0 protocol ipv6 parent 1:0 prio $((filter_prio + 3000)) u32 \
-                match u8 17 0xff at 6 match u16 $sel 0xffff at 40 flowid $class_id 2>/dev/null || true
+                match u8 17 0xff at 6 match u16 "$sel" 0xffff at 40 flowid "$class_id" 2>/dev/null || true
         fi
     done < <(port_selectors "$port")
     return 0
@@ -2791,30 +2968,32 @@ remove_ingress_filters() {
     while read -r sel; do
         [ -z "$sel" ] && continue
         if is_port_range "$sel"; then
-            local mark_id=$(generate_port_range_mark "$sel")
-            local mark_hex=$(printf '0x%x' "$mark_id")
-            tc filter del dev ifb0 protocol ip parent 1:0 prio 1 handle $mark_hex fw 2>/dev/null || true
-            tc filter del dev ifb0 protocol ip parent 1:0 prio 1 handle $mark_id fw 2>/dev/null || true
-            tc filter del dev ifb0 protocol ipv6 parent 1:0 prio 2 handle $mark_hex fw 2>/dev/null || true
-            tc filter del dev ifb0 protocol ipv6 parent 1:0 prio 2 handle $mark_id fw 2>/dev/null || true
+            local mark_id
+            mark_id=$(generate_port_range_mark "$sel")
+            local mark_hex
+            mark_hex=$(printf '0x%x' "$mark_id")
+            tc filter del dev ifb0 protocol ip parent 1:0 prio 1 handle "$mark_hex" fw 2>/dev/null || true
+            tc filter del dev ifb0 protocol ip parent 1:0 prio 1 handle "$mark_id" fw 2>/dev/null || true
+            tc filter del dev ifb0 protocol ipv6 parent 1:0 prio 2 handle "$mark_hex" fw 2>/dev/null || true
+            tc filter del dev ifb0 protocol ipv6 parent 1:0 prio 2 handle "$mark_id" fw 2>/dev/null || true
         else
             local filter_prio=$((sel % 1000 + 1))
             tc filter del dev ifb0 protocol ip parent 1:0 prio $filter_prio u32 \
-                match ip protocol 6 0xff match ip dport $sel 0xffff 2>/dev/null || true
+                match ip protocol 6 0xff match ip dport "$sel" 0xffff 2>/dev/null || true
             tc filter del dev ifb0 protocol ip parent 1:0 prio $filter_prio u32 \
-                match ip protocol 6 0xff match ip sport $sel 0xffff 2>/dev/null || true
+                match ip protocol 6 0xff match ip sport "$sel" 0xffff 2>/dev/null || true
             tc filter del dev ifb0 protocol ip parent 1:0 prio $((filter_prio + 1000)) u32 \
-                match ip protocol 17 0xff match ip dport $sel 0xffff 2>/dev/null || true
+                match ip protocol 17 0xff match ip dport "$sel" 0xffff 2>/dev/null || true
             tc filter del dev ifb0 protocol ip parent 1:0 prio $((filter_prio + 1000)) u32 \
-                match ip protocol 17 0xff match ip sport $sel 0xffff 2>/dev/null || true
+                match ip protocol 17 0xff match ip sport "$sel" 0xffff 2>/dev/null || true
             tc filter del dev ifb0 protocol ipv6 parent 1:0 prio $((filter_prio + 2000)) u32 \
-                match u8 6 0xff at 6 match u16 $sel 0xffff at 42 2>/dev/null || true
+                match u8 6 0xff at 6 match u16 "$sel" 0xffff at 42 2>/dev/null || true
             tc filter del dev ifb0 protocol ipv6 parent 1:0 prio $((filter_prio + 2000)) u32 \
-                match u8 6 0xff at 6 match u16 $sel 0xffff at 40 2>/dev/null || true
+                match u8 6 0xff at 6 match u16 "$sel" 0xffff at 40 2>/dev/null || true
             tc filter del dev ifb0 protocol ipv6 parent 1:0 prio $((filter_prio + 3000)) u32 \
-                match u8 17 0xff at 6 match u16 $sel 0xffff at 42 2>/dev/null || true
+                match u8 17 0xff at 6 match u16 "$sel" 0xffff at 42 2>/dev/null || true
             tc filter del dev ifb0 protocol ipv6 parent 1:0 prio $((filter_prio + 3000)) u32 \
-                match u8 17 0xff at 6 match u16 $sel 0xffff at 40 2>/dev/null || true
+                match u8 17 0xff at 6 match u16 "$sel" 0xffff at 40 2>/dev/null || true
         fi
     done < <(port_selectors "$port")
 }
@@ -2826,10 +3005,11 @@ remove_ingress_shaping() {
         return 0
     fi
 
-    local class_id=$(generate_tc_class_id "$port")
+    local class_id
+    class_id=$(generate_tc_class_id "$port")
     remove_ingress_filters "$port"
-    tc qdisc del dev ifb0 parent $class_id 2>/dev/null || true
-    tc class del dev ifb0 classid $class_id 2>/dev/null || true
+    tc qdisc del dev ifb0 parent "$class_id" 2>/dev/null || true
+    tc class del dev ifb0 classid "$class_id" 2>/dev/null || true
 
     if [ -n "$(get_vps_tc_ceiling)" ]; then
         return 0
@@ -2839,7 +3019,7 @@ remove_ingress_shaping() {
     if [ "$(tc class show dev ifb0 2>/dev/null | grep -c "parent 1:1" || true)" -eq 0 ]; then
         local dev
         for dev in $(list_shaping_interfaces); do
-            tc qdisc del dev $dev ingress 2>/dev/null || true
+            tc qdisc del dev "$dev" ingress 2>/dev/null || true
         done
         tc qdisc del dev ifb0 root 2>/dev/null || true
         ip link set ifb0 down 2>/dev/null || true
@@ -2855,23 +3035,24 @@ remove_tc_limit() {
         return 0
     fi
 
-    local class_id=$(generate_tc_class_id "$port")
+    local class_id
+    class_id=$(generate_tc_class_id "$port")
 
     remove_egress_filters "$port"
     local dev remaining=0
     for dev in $(list_shaping_interfaces); do
-        tc qdisc del dev $dev parent $class_id 2>/dev/null || true
-        tc class del dev $dev classid $class_id 2>/dev/null || true
+        tc qdisc del dev "$dev" parent "$class_id" 2>/dev/null || true
+        tc class del dev "$dev" classid "$class_id" 2>/dev/null || true
     done
 
     remove_ingress_shaping "$port"
 
     for dev in $(list_shaping_interfaces); do
-        remaining=$((remaining + $(tc class show dev $dev 2>/dev/null | grep -c "parent 1:1" || true)))
+        remaining=$((remaining + $(tc class show dev "$dev" 2>/dev/null | grep -c "parent 1:1" || true)))
     done
     if [ "$remaining" -eq 0 ]; then
         for dev in $(list_shaping_interfaces); do
-            tc qdisc del dev $dev root 2>/dev/null || true
+            tc qdisc del dev "$dev" root 2>/dev/null || true
         done
     fi
 }
@@ -2882,7 +3063,7 @@ manage_traffic_reset() {
     echo "2. 立即重置"
     echo "0. 返回主菜单"
     echo
-    read -p "请选择操作 [0-2]: " choice
+    read -r -p "请选择操作 [0-2]: " choice
 
     case $choice in
         1) set_reset_day ;;
@@ -2896,7 +3077,8 @@ set_reset_day() {
     echo -e "${BLUE}=== 重置流量月重置日设置 ===${NC}"
     echo
 
-    local active_ports=($(get_active_ports))
+    local -a active_ports
+    mapfile -t active_ports < <(get_active_ports)
 
     if ! show_port_list; then
         sleep 2
@@ -2905,6 +3087,8 @@ set_reset_day() {
     fi
     echo
 
+
+    local choice_input=""
     read_user_choice manage_traffic_reset "请选择要设置重置日期的端口（多端口使用逗号,分隔） [0返回,1-${#active_ports[@]}]: " choice_input || return
 
     local valid_choices=()
@@ -2931,7 +3115,7 @@ set_reset_day() {
     echo "为 $display_list 设置月重置日期:"
     echo "请输入月重置日（多端口使用逗号,分隔）(0代表不重置):"
     echo "(只输入一个值，应用到所有端口):"
-    read -p "月重置日 [0-31]: " reset_day_input
+    read -r -p "月重置日 [0-31]: " reset_day_input
 
     local RESET_DAYS=()
     parse_comma_separated_input "$reset_day_input" RESET_DAYS
@@ -2947,7 +3131,8 @@ set_reset_day() {
     local success_count=0
     for i in "${!ports_to_set[@]}"; do
         local port="${ports_to_set[$i]}"
-        local reset_day=$(echo "${RESET_DAYS[$i]}" | tr -d ' ')
+        local reset_day
+        reset_day=$(echo "${RESET_DAYS[$i]}" | tr -d ' ')
 
         if ! [[ "$reset_day" =~ ^[0-9]+$ ]] || [ "$reset_day" -lt 0 ] || [ "$reset_day" -gt 31 ]; then
             echo -e "${RED}$(get_port_display_name "$port") 重置日期无效: $reset_day，必须是0-31之间的数字${NC}"
@@ -2959,12 +3144,13 @@ set_reset_day() {
             remove_port_auto_reset_cron "$port"
             echo -e "${GREEN}$(get_port_display_name "$port") 已取消自动重置${NC}"
         else
-            local monthly_limit=$(jq -r ".ports.\"$port\".quota.monthly_limit // \"unlimited\"" "$CONFIG_FILE")
+            local monthly_limit
+            monthly_limit=$(jq -r --arg k "$port" '.ports[$k].quota.monthly_limit // "unlimited"' "$CONFIG_FILE")
             if [ "$monthly_limit" = "unlimited" ]; then
                 echo -e "${YELLOW}$(get_port_display_name "$port") 未设置流量配额，请先通过「端口限制设置管理→设置端口流量配额」设置配额后再设置重置日${NC}"
                 continue
             fi
-            update_config ".ports.\"$port\".quota.reset_day = $reset_day"
+            update_config --arg k "$port" --argjson day "$reset_day" '.ports[$k].quota.reset_day = $day'
             setup_port_auto_reset_cron "$port"
             echo -e "${GREEN}$(get_port_display_name "$port") 月重置日设置成功: 每月${reset_day}日${NC}"
         fi
@@ -2983,7 +3169,8 @@ immediate_reset() {
     echo -e "${BLUE}=== 立即重置 ===${NC}"
     echo
 
-    local active_ports=($(get_active_ports))
+    local -a active_ports
+    mapfile -t active_ports < <(get_active_ports)
 
     if ! show_port_list; then
         sleep 2
@@ -2992,6 +3179,8 @@ immediate_reset() {
     fi
     echo
 
+
+    local choice_input=""
     read_user_choice manage_traffic_reset "请选择要立即重置的端口（多端口使用逗号,分隔） [0返回,1-${#active_ports[@]}]: " choice_input || return
 
     local valid_choices=()
@@ -3016,12 +3205,16 @@ immediate_reset() {
     for port in "${ports_to_reset[@]}"; do
         [ "$port" = "$VPS_PORT_ID" ] && collect_vps_traffic
 
-        local traffic_data=($(get_nftables_counter_data "$port"))
+        local -a traffic_data
+        read -ra traffic_data <<< "$(get_nftables_counter_data "$port")"
         local input_bytes=${traffic_data[0]}
         local output_bytes=${traffic_data[1]}
-        local billing_mode=$(jq -r ".ports.\"$port\".billing_mode // \"double\"" "$CONFIG_FILE")
-        local total_bytes=$(calculate_total_traffic "$input_bytes" "$output_bytes" "$billing_mode")
-        local total_formatted=$(format_bytes $total_bytes)
+        local billing_mode
+        billing_mode=$(jq -r --arg k "$port" '.ports[$k].billing_mode // "double"' "$CONFIG_FILE")
+        local total_bytes
+        total_bytes=$(calculate_total_traffic "$input_bytes" "$output_bytes" "$billing_mode")
+        local total_formatted
+        total_formatted=$(format_bytes "$total_bytes")
 
         echo "  $(get_port_display_name "$port"): $total_formatted"
         total_all_traffic=$((total_all_traffic + total_bytes))
@@ -3030,17 +3223,20 @@ immediate_reset() {
     echo
     echo "总计流量: $(format_bytes $total_all_traffic)"
     echo -e "${YELLOW}警告：重置后流量统计将清零，此操作不可撤销！${NC}"
-    read -p "确认重置选定端口的流量统计? [y/N]: " confirm
+    read -r -p "确认重置选定端口的流量统计? [y/N]: " confirm
 
     if [[ "$confirm" =~ ^[Yy]$ ]]; then
         local reset_count=0
         for port in "${ports_to_reset[@]}"; do
             [ "$port" = "$VPS_PORT_ID" ] && collect_vps_traffic
-            local traffic_data=($(get_nftables_counter_data "$port"))
+            local -a traffic_data
+            read -ra traffic_data <<< "$(get_nftables_counter_data "$port")"
             local input_bytes=${traffic_data[0]}
             local output_bytes=${traffic_data[1]}
-            local billing_mode=$(jq -r ".ports.\"$port\".billing_mode // \"double\"" "$CONFIG_FILE")
-            local total_bytes=$(calculate_total_traffic "$input_bytes" "$output_bytes" "$billing_mode")
+            local billing_mode
+            billing_mode=$(jq -r --arg k "$port" '.ports[$k].billing_mode // "double"' "$CONFIG_FILE")
+            local total_bytes
+            total_bytes=$(calculate_total_traffic "$input_bytes" "$output_bytes" "$billing_mode")
 
             reset_port_nftables_counters "$port"
             record_reset_history "$port" "$total_bytes"
@@ -3065,18 +3261,22 @@ auto_reset_port() {
 
     [ "$port" = "$VPS_PORT_ID" ] && collect_vps_traffic
 
-    local traffic_data=($(get_nftables_counter_data "$port"))
+    local -a traffic_data
+    read -ra traffic_data <<< "$(get_nftables_counter_data "$port")"
     local input_bytes=${traffic_data[0]}
     local output_bytes=${traffic_data[1]}
-    local billing_mode=$(jq -r ".ports.\"$port\".billing_mode // \"double\"" "$CONFIG_FILE")
-    local total_bytes=$(calculate_total_traffic "$input_bytes" "$output_bytes" "$billing_mode")
+    local billing_mode
+    billing_mode=$(jq -r --arg k "$port" '.ports[$k].billing_mode // "double"' "$CONFIG_FILE")
+    local total_bytes
+    total_bytes=$(calculate_total_traffic "$input_bytes" "$output_bytes" "$billing_mode")
 
     reset_port_nftables_counters "$port" || return 1
     record_reset_history "$port" "$total_bytes" || return 1
 
-    local port_label=$(get_port_display_name "$port")
+    local port_label
+    port_label=$(get_port_display_name "$port")
 
-    log_notification "$port_label 自动重置完成，重置前流量: $(format_bytes $total_bytes)"
+    log_notification "$port_label 自动重置完成，重置前流量: $(format_bytes "$total_bytes")"
 
     echo "$port_label 自动重置完成"
 }
@@ -3086,8 +3286,10 @@ reset_port_nftables_counters() {
 
     if [ "$port" = "$VPS_PORT_ID" ]; then
         vps_lock
-        local data=$(vps_read_data)
-        local new_data=$(printf '%s' "$data" | jq -c --arg now "$(get_beijing_time +%s)" \
+        local data
+        data=$(vps_read_data)
+        local new_data
+        new_data=$(printf '%s' "$data" | jq -c --arg now "$(get_beijing_time +%s)" \
             '.monthly = {ifaces: {}, reset_at: ($now | tonumber)}' 2>/dev/null) || new_data="$data"
         vps_write_data "$new_data"
         vps_unlock
@@ -3095,12 +3297,18 @@ reset_port_nftables_counters() {
     fi
 
     NFT_TABLE_CACHE=""
-    local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
-    local family=$(jq -r '.nftables.family' "$CONFIG_FILE")
-    local counter_key=$(get_counter_key "$port")
-    local in_name=$(get_counter_name "$counter_key" in)
-    local out_name=$(get_counter_name "$counter_key" out)
-    local quota_name=$(get_quota_name "$counter_key")
+    local table_name
+    table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE")
+    local family
+    family=$(jq -r '.nftables.family' "$CONFIG_FILE")
+    local counter_key
+    counter_key=$(get_counter_key "$port")
+    local in_name
+    in_name=$(get_counter_name "$counter_key" in)
+    local out_name
+    out_name=$(get_counter_name "$counter_key" out)
+    local quota_name
+    quota_name=$(get_quota_name "$counter_key")
 
     if jq -e --arg k "$port" '(.ports[$k].billing_mode // "double") == "double"' "$CONFIG_FILE" >/dev/null; then
         nft reset counter "$family" "$table_name" "$in_name" >/dev/null 2>&1 || return 1
@@ -3114,14 +3322,15 @@ reset_port_nftables_counters() {
 record_reset_history() {
     local port=$1
     local traffic_bytes=$2
-    local timestamp=$(get_beijing_time +%s)
+    local timestamp
+    timestamp=$(get_beijing_time +%s)
     local history_file="$CONFIG_DIR/reset_history.log"
 
     mkdir -p "$(dirname "$history_file")"
 
     echo "$timestamp|$port|$traffic_bytes" >> "$history_file"
 
-    if [ $(wc -l < "$history_file" 2>/dev/null || echo 0) -gt 100 ]; then
+    if [ "$(wc -l < "$history_file" 2>/dev/null || echo 0)" -gt 100 ]; then
         tail -n 100 "$history_file" > "${history_file}.tmp"
         mv "${history_file}.tmp" "$history_file"
     fi
@@ -3135,7 +3344,7 @@ manage_configuration() {
     echo "2. 导入配置包"
     echo "0. 返回上级菜单"
     echo
-    read -p "请输入选择 [0-2]: " choice
+    read -r -p "请输入选择 [0-2]: " choice
 
     case $choice in
         1) export_config ;;
@@ -3143,6 +3352,26 @@ manage_configuration() {
         0) show_main_menu ;;
         *) echo -e "${RED}无效选择，请输入0-2${NC}"; sleep 1; manage_configuration ;;
     esac
+}
+
+redact_config() {
+    jq -e 'del(.notifications.telegram.control) |
+        walk(if type == "object" then
+          with_entries(if (.key | test("^(bot_token|webhook_url|resend_api_key|api_key|token|password|secret)$"; "i"))
+                       then .value = "" else . end)
+        else . end) |
+        .notifications |= ((. // {}) | with_entries(.value.enabled = false |
+            .value.status_notifications.enabled = false))' "$1"
+}
+
+safe_extract_tar() {
+    python3 -I -B "${SCRIPT_PATH%/*}/lib/safe_config.py" extract "$1" "$2" dog
+}
+
+validate_import_config() {
+    jq -es 'length == 1 and (.[0] |
+      .nftables.family == "inet" and .nftables.table_name == "port_traffic_monitor" and
+      (.ports | type == "object" and (keys | all(test("^(00|[0-9]{1,5}(-[0-9]{1,5})?(,[0-9]{1,5}(-[0-9]{1,5})?)*)$")))))' "$1" >/dev/null
 }
 
 export_config() {
@@ -3156,7 +3385,8 @@ export_config() {
         return
     fi
 
-    local timestamp=$(get_beijing_time +%Y%m%d-%H%M%S)
+    local timestamp
+    timestamp=$(get_beijing_time +%Y%m%d-%H%M%S)
     local backup_name="port-traffic-dog-config-${timestamp}.tar.gz"
     local backup_path="/root/${backup_name}"
 
@@ -3166,18 +3396,23 @@ export_config() {
     echo "  - 端口监控数据"
     echo "  - 整机流量数据"
     echo "  - 通知配置"
-    echo "  - 日志文件"
-    echo
-
-    local temp_dir=$(mktemp -d)
+    echo "  - 不含设备密钥、系统规则或运行日志"
+    local temp_dir choice file
+    temp_dir=$(mktemp -d) || return 1
     local package_dir="$temp_dir/port-traffic-dog-config"
-
     collect_vps_traffic
-
-    # 设备私钥和登记仅属于本机，配置迁移不得携带。
     mkdir -m 700 "$package_dir"
-    find "$CONFIG_DIR" -mindepth 1 -maxdepth 1 ! -name 'devices.d' ! -name 'devices.json' ! -name '.*' \
-        -exec cp -a -t "$package_dir" -- {} +
+    read -r -p '默认隐藏凭据。明文备份用后请安全销毁，输入「包含凭据」才保留: ' choice || choice=''
+    if [[ $choice == 包含凭据 ]]; then
+        install -m 600 "$CONFIG_FILE" "$package_dir/config.json"
+    else
+        redact_config "$CONFIG_FILE" > "$package_dir/config.json" || { rm -rf "$temp_dir"; return 1; }
+    fi
+    for file in traffic_data.json vps_traffic.json reset_history.log; do
+        if [[ -f $CONFIG_DIR/$file && ! -L $CONFIG_DIR/$file ]]; then
+            install -m 600 "$CONFIG_DIR/$file" "$package_dir/$file"
+        fi
+    done
 
     cat > "$package_dir/package_info.txt" << EOF
 ===================
@@ -3188,13 +3423,15 @@ export_config() {
 包含端口: $(jq -r '.ports | keys | join(", ")' "$CONFIG_FILE" 2>/dev/null || echo "无")
 EOF
 
-    cd "$temp_dir"
-    tar -czf "$backup_path" port-traffic-dog-config/ 2>/dev/null
+    [[ ! -e $backup_path && ! -L $backup_path ]] || { rm -rf "$temp_dir"; return 1; }
+    tar -czf "$backup_path" -C "$temp_dir" port-traffic-dog-config/ || { rm -rf "$temp_dir"; return 1; }
+    chmod 600 "$backup_path"
 
     rm -rf "$temp_dir"
 
     if [ -f "$backup_path" ]; then
-        local file_size=$(du -h "$backup_path" | cut -f1)
+        local file_size
+        file_size=$(du -h "$backup_path" | cut -f1)
         echo -e "${GREEN}配置包导出成功${NC}"
         echo
         echo "文件信息："
@@ -3206,7 +3443,7 @@ EOF
     fi
 
     echo
-    read -p "按回车键返回..."
+    read -r -p "按回车键返回..."
     manage_configuration
 }
 
@@ -3217,7 +3454,7 @@ import_config() {
     echo "请输入配置包路径 (支持绝对路径或相对路径):"
     echo "例如: /root/port-traffic-dog-config-20241227-143022.tar.gz"
     echo
-    read -p "配置包路径: " package_path
+    read -r -p "配置包路径: " package_path
 
     if [ -z "$package_path" ]; then
         echo -e "${RED}错误：路径不能为空${NC}"
@@ -3244,50 +3481,22 @@ import_config() {
     echo
     echo "正在验证配置包..."
 
-    local temp_dir=$(mktemp -d)
-
-    cd "$temp_dir"
-    if ! tar -tzf "$package_path" >/dev/null 2>&1; then
-        echo -e "${RED}错误：配置包文件损坏或格式错误${NC}"
-        rm -rf "$temp_dir"
-        sleep 2
-        import_config
-        return
+    local temp_dir
+    temp_dir=$(mktemp -d) || return 1
+    local extracted_config="$temp_dir/port-traffic-dog-config"
+    if ! safe_extract_tar "$package_path" "$temp_dir" ||
+       ! validate_import_config "$extracted_config/config.json" ||
+       ! jq -e 'del(.notifications.telegram.control) |
+           .ports[] |= (.billing_mode //= "double" | .quota.monthly_limit //= "unlimited") |
+           .notifications |= ((. // {}) | with_entries(.value.enabled = false |
+             .value.status_notifications.enabled = false))' "$extracted_config/config.json" > "$temp_dir/validated"; then
+        echo "配置包结构或字段无效，未更改本机配置。" >&2
+        rm -rf -- "$temp_dir"
+        return 1
     fi
 
-    
-    tar -xzf "$package_path" 2>/dev/null
-
-    
-    local config_dir_name=$(ls | head -n1)
-    if [ ! -d "$config_dir_name" ]; then
-        echo -e "${RED}错误：配置包结构异常${NC}"
-        rm -rf "$temp_dir"
-        sleep 2
-        import_config
-        return
-    fi
-
-    local extracted_config="$temp_dir/$config_dir_name"
-
-    if [ ! -f "$extracted_config/config.json" ]; then
-        echo -e "${RED}错误：配置包中缺少 config.json 文件${NC}"
-        rm -rf "$temp_dir"
-        sleep 2
-        import_config
-        return
-    fi
-
-    echo -e "${GREEN}配置包验证通过${NC}"
-    echo
-
-    if [ -f "$extracted_config/package_info.txt" ]; then
-        echo -e "${GREEN}端口流量狗配置包信息：${NC}"
-        cat "$extracted_config/package_info.txt"
-        echo
-    fi
-
-    local import_ports=$(jq -r '.ports | keys | join(", ")' "$extracted_config/config.json" 2>/dev/null || echo "无")
+    local import_ports
+    import_ports=$(jq -r '.ports | keys | join(", ")' "$extracted_config/config.json" 2>/dev/null || echo "无")
     echo "包含端口: $import_ports"
     echo
 
@@ -3297,7 +3506,7 @@ import_config() {
     echo "  2. 替换为新的配置"
     echo "  3. 重新应用监控规则"
     echo
-    read -p "确认导入配置包? [y/N]: " confirm
+    read -r -p "确认导入配置包? [y/N]: " confirm
 
     if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
         echo "取消导入"
@@ -3312,25 +3521,31 @@ import_config() {
     disable_telegram_control
 
     echo "正在停止当前端口监控..."
-    local current_ports=($(get_active_ports 2>/dev/null || true))
+    local -a current_ports
+    mapfile -t current_ports < <(get_active_ports 2>/dev/null || true)
     for port in "${current_ports[@]}"; do
         remove_nftables_rules "$port" 2>/dev/null || true
+        remove_nftables_quota "$port" 2>/dev/null || true
+        remove_expiry_block "$port" 2>/dev/null || true
         remove_tc_limit "$port" 2>/dev/null || true
     done
 
     
     echo "正在导入新配置..."
-    # 保留本机登记和密钥，忽略外部包内的同名路径。
-    mkdir -p "$CONFIG_DIR"
-    find "$CONFIG_DIR" -mindepth 1 -maxdepth 1 ! -name 'devices.d' ! -name 'devices.json' ! -name '.*' \
-        -exec rm -rf -- {} +
-    find "$extracted_config" -mindepth 1 -maxdepth 1 ! -name 'devices.d' ! -name 'devices.json' ! -name '.*' \
-        -exec cp -a -t "$CONFIG_DIR" -- {} +
-    chmod 700 "$CONFIG_DIR"
-    # 不从备份继承远程管理授权。
-    update_config 'del(.notifications.telegram.control)'
-
-    
+    # Only install validated data. Never replay a foreign monitor.nft or import authorizations.
+    local file staged
+    staged=$(mktemp "$CONFIG_DIR/.import.XXXXXXXX") || return 1
+    install -m 600 "$temp_dir/validated" "$staged" && mv -fT "$staged" "$CONFIG_FILE" || return 1
+    rm -f -- "$CONFIG_DIR/monitor.nft"
+    for file in traffic_data.json vps_traffic.json reset_history.log; do
+        if [[ -f $extracted_config/$file ]]; then
+            install -m 600 "$extracted_config/$file" "$CONFIG_DIR/$file" || return 1
+        else
+            rm -f -- "$CONFIG_DIR/$file"
+        fi
+    done
+    migrate_ports_schema
+    migrate_notifications_schema
     echo "正在重新应用监控规则..."
 
     
@@ -3339,21 +3554,29 @@ import_config() {
     ensure_vps_port_config
 
     
-    local new_ports=($(get_active_ports))
+    restore_traffic_data_from_backup
+    local -a new_ports
+    mapfile -t new_ports < <(get_active_ports)
     for port in "${new_ports[@]}"; do
         add_nftables_rules "$port"
+        check_and_apply_expiry "$port"
 
-        local quota_enabled=$(jq -r ".ports.\"$port\".quota.enabled // false" "$CONFIG_FILE")
-        local monthly_limit=$(jq -r ".ports.\"$port\".quota.monthly_limit // \"unlimited\"" "$CONFIG_FILE")
+        local quota_enabled
+        quota_enabled=$(jq -r --arg k "$port" '.ports[$k].quota.enabled // false' "$CONFIG_FILE")
+        local monthly_limit
+        monthly_limit=$(jq -r --arg k "$port" '.ports[$k].quota.monthly_limit // "unlimited"' "$CONFIG_FILE")
         if [ "$quota_enabled" = "true" ] && [ "$monthly_limit" != "unlimited" ]; then
             apply_nftables_quota "$port" "$monthly_limit"
         fi
 
         
-        local limit_enabled=$(jq -r ".ports.\"$port\".bandwidth_limit.enabled // false" "$CONFIG_FILE")
-        local rate_limit=$(jq -r ".ports.\"$port\".bandwidth_limit.rate // \"unlimited\"" "$CONFIG_FILE")
+        local limit_enabled
+        limit_enabled=$(jq -r --arg k "$port" '.ports[$k].bandwidth_limit.enabled // false' "$CONFIG_FILE")
+        local rate_limit
+        rate_limit=$(jq -r --arg k "$port" '.ports[$k].bandwidth_limit.rate // "unlimited"' "$CONFIG_FILE")
         if [ "$limit_enabled" = "true" ] && [ "$rate_limit" != "unlimited" ]; then
-            local tc_limit=$(convert_bandwidth_to_tc "$rate_limit")
+            local tc_limit
+            tc_limit=$(convert_bandwidth_to_tc "$rate_limit")
             if [ -n "$tc_limit" ]; then
                 apply_tc_limit "$port" "$tc_limit" || true
             fi
@@ -3364,6 +3587,8 @@ import_config() {
     rm -rf "$temp_dir"
 
     echo
+    sync_dog_cron || return 1
+    python3 -I -B "${SCRIPT_PATH%/*}/notifications/maintenance.py" snapshot || return 1
     echo -e "${GREEN}配置导入完成${NC}"
     echo
     echo "导入结果："
@@ -3374,86 +3599,27 @@ import_config() {
     echo
     echo -e "${YELLOW}提示：${NC}"
     echo "  - 所有端口监控规则已重新应用"
-    echo "  - 通知配置已恢复"
+    echo "  - 通知和管理已关闭，请核对接收方和凭据后重新启用"
     echo "  - 历史数据已恢复"
 
     echo
-    read -p "按回车键返回..."
+    read -r -p "按回车键返回..."
     manage_configuration
 }
 
 install_update_script() (
-    local installer="${SCRIPT_PATH%/*}/install.sh" tmp
-    if [[ ! -f $installer ]]; then
-        tmp=$(mktemp) || exit 1
-        trap 'rm -f "$tmp"' EXIT
-        curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 60 \
-            https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh -o "$tmp" || exit 1
-        installer=$tmp
-    fi
+    local installer="${SCRIPT_PATH%/*}/install.sh"
+    [[ -f $installer && ! -L $installer ]] || { echo '缺少本地安装器，请重新安装可信发布包。' >&2; exit 1; }
     bash "$installer" "$@"
 )
 
-uninstall_script() {
-    echo "托管安装已禁用卸载"; return 1
-    echo -e "${BLUE}卸载脚本${NC}"
-    echo "────────────────────────────────────────────────────────"
-
-    echo -e "${YELLOW}将要删除以下内容:${NC}"
-    echo "  - 脚本文件: $SCRIPT_PATH"
-    echo "  - 快捷命令: /usr/local/bin/$SHORTCUT_COMMAND"
-    echo "  - 配置目录: $CONFIG_DIR"
-    echo "  - 所有nftables规则"
-    echo "  - 所有TC限制规则"
-    echo "  - 整机流量监控及数据"
-    echo "  - 通知定时任务"
-    echo
-    echo -e "${RED}警告：此操作将完全删除端口流量狗及其所有数据！${NC}"
-    read -p "确认卸载? [y/N]: " confirm
-
-    if [[ "$confirm" =~ ^[Yy]$ ]]; then
-        echo -e "${YELLOW}正在卸载...${NC}"
-        disable_telegram_control
-
-        local active_ports=($(get_active_ports 2>/dev/null || true))
-        for port in "${active_ports[@]}"; do
-            remove_nftables_rules "$port" 2>/dev/null || true
-            remove_tc_limit "$port" 2>/dev/null || true
-        done
-
-        local table_name=$(jq -r '.nftables.table_name' "$CONFIG_FILE" 2>/dev/null || echo "port_traffic_monitor")
-        local family=$(jq -r '.nftables.family' "$CONFIG_FILE" 2>/dev/null || echo "inet")
-        nft delete table $family $table_name >/dev/null 2>&1 || true
-
-        remove_telegram_notification_cron 2>/dev/null || true
-        remove_webhook_notification_cron 2>/dev/null || true
-        remove_restore_cron 2>/dev/null || true
-        remove_vps_collect_cron 2>/dev/null || true
-        remove_expiry_check_cron 2>/dev/null || true
-
-        rm -rf "$CONFIG_DIR" 2>/dev/null || true
-        rm -f "/usr/local/bin/$SHORTCUT_COMMAND" 2>/dev/null || true
-        rm -f "$SCRIPT_PATH" 2>/dev/null || true
-
-        echo -e "${GREEN}卸载完成！${NC}"
-        echo -e "${YELLOW}感谢使用端口流量狗！${NC}"
-        exit 0
-    else
-        echo "取消卸载"
-        sleep 1
-        show_main_menu
-    fi
-}
+uninstall_script() { echo "托管安装已禁用卸载"; return 1; }
 
 disable_telegram_control() {
-    local tmp
     update_config 'del(.notifications.telegram.control)' || return 1
     # 等待正在执行的管理操作结束后再卸载、导入或更换机器人。
     flock -w 60 "$CONFIG_DIR/.telegram.lock" true || return 1
-    tmp=$(mktemp) || return 1
-    crontab -l 2>/dev/null | awk '!/# 端口流量狗Telegram管理/' > "$tmp" || { rm -f "$tmp"; return 1; }
-    crontab "$tmp" || { rm -f "$tmp"; return 1; }
-    rm -f "$tmp"
+    sync_dog_cron
 }
 
 manage_notifications() {
@@ -3463,13 +3629,14 @@ manage_notifications() {
     echo "3. Telegram 双向端口管理"
     echo "0. 返回主菜单"
     echo
-    read -p "请选择操作 [0-3]: " choice
+    read -r -p "请选择操作 [0-3]: " choice
 
     case $choice in
         1) manage_telegram_notifications ;;
         2) manage_webhook_notifications ;;
         3)
             if [ -f "$TELEGRAM_CONTROL" ]; then
+                # shellcheck source=notifications/telegram-control.sh
                 source "$TELEGRAM_CONTROL"
                 tg_configure_control || echo "管理配置失败，请检查通知日志及 crontab。"
             else
@@ -3487,7 +3654,7 @@ manage_telegram_notifications() {
     local telegram_script="${SCRIPT_PATH%/*}/notifications/telegram.sh"
 
     if [ -f "$telegram_script" ]; then
-        export_notification_functions
+        # shellcheck source=notifications/telegram.sh
         source "$telegram_script"
         telegram_configure
         manage_notifications
@@ -3503,7 +3670,7 @@ manage_webhook_notifications() {
     local webhook_script="${SCRIPT_PATH%/*}/notifications/webhook.sh"
 
     if [ -f "$webhook_script" ]; then
-        export_notification_functions
+        # shellcheck source=notifications/webhook.sh
         source "$webhook_script"
         webhook_configure
         manage_notifications
@@ -3515,60 +3682,14 @@ manage_webhook_notifications() {
     fi
 }
 
-setup_telegram_notification_cron() {
-    local script_path="$CRON_SCRIPT"
-    local temp_cron=$(mktemp)
-
-    crontab -l 2>/dev/null | awk '!/# 端口流量狗Telegram通知/' > "$temp_cron" || { rm -f "$temp_cron"; return 1; }
-
-    local telegram_enabled=$(jq -r '.notifications.telegram.status_notifications.enabled // false' "$CONFIG_FILE")
-    if [ "$telegram_enabled" = "true" ]; then
-        local status_interval=$(jq -r '.notifications.telegram.status_notifications.interval' "$CONFIG_FILE")
-        case "$status_interval" in
-            "1m")  echo "* * * * * $script_path --send-telegram-status >/dev/null 2>&1  # 端口流量狗Telegram通知" >> "$temp_cron" ;;
-            "15m") echo "*/15 * * * * $script_path --send-telegram-status >/dev/null 2>&1  # 端口流量狗Telegram通知" >> "$temp_cron" ;;
-            "30m") echo "*/30 * * * * $script_path --send-telegram-status >/dev/null 2>&1  # 端口流量狗Telegram通知" >> "$temp_cron" ;;
-            "1h")  echo "0 * * * * $script_path --send-telegram-status >/dev/null 2>&1  # 端口流量狗Telegram通知" >> "$temp_cron" ;;
-            "2h")  echo "0 */2 * * * $script_path --send-telegram-status >/dev/null 2>&1  # 端口流量狗Telegram通知" >> "$temp_cron" ;;
-            "6h")  echo "0 */6 * * * $script_path --send-telegram-status >/dev/null 2>&1  # 端口流量狗Telegram通知" >> "$temp_cron" ;;
-            "12h") echo "0 */12 * * * $script_path --send-telegram-status >/dev/null 2>&1  # 端口流量狗Telegram通知" >> "$temp_cron" ;;
-            "24h") echo "0 0 * * * $script_path --send-telegram-status >/dev/null 2>&1  # 端口流量狗Telegram通知" >> "$temp_cron" ;;
-        esac
-    fi
-
-    crontab "$temp_cron" || { rm -f "$temp_cron"; return 1; }
-    rm -f "$temp_cron"
-}
-
-setup_webhook_notification_cron() {
-    local script_path="$CRON_SCRIPT"
-    local temp_cron=$(mktemp)
-    crontab -l 2>/dev/null | grep -v "# 端口流量狗Webhook通知" > "$temp_cron" || true
-
-    local webhook_enabled=$(jq -r '.notifications.webhook.status_notifications.enabled // false' "$CONFIG_FILE")
-    if [ "$webhook_enabled" = "true" ]; then
-        local webhook_interval=$(jq -r '.notifications.webhook.status_notifications.interval' "$CONFIG_FILE")
-        case "$webhook_interval" in
-            "1m")  echo "* * * * * $script_path --send-webhook-status >/dev/null 2>&1  # 端口流量狗Webhook通知" >> "$temp_cron" ;;
-            "15m") echo "*/15 * * * * $script_path --send-webhook-status >/dev/null 2>&1  # 端口流量狗Webhook通知" >> "$temp_cron" ;;
-            "30m") echo "*/30 * * * * $script_path --send-webhook-status >/dev/null 2>&1  # 端口流量狗Webhook通知" >> "$temp_cron" ;;
-            "1h")  echo "0 * * * * $script_path --send-webhook-status >/dev/null 2>&1  # 端口流量狗Webhook通知" >> "$temp_cron" ;;
-            "2h")  echo "0 */2 * * * $script_path --send-webhook-status >/dev/null 2>&1  # 端口流量狗Webhook通知" >> "$temp_cron" ;;
-            "6h")  echo "0 */6 * * * $script_path --send-webhook-status >/dev/null 2>&1  # 端口流量狗Webhook通知" >> "$temp_cron" ;;
-            "12h") echo "0 */12 * * * $script_path --send-webhook-status >/dev/null 2>&1  # 端口流量狗Webhook通知" >> "$temp_cron" ;;
-            "24h") echo "0 0 * * * $script_path --send-webhook-status >/dev/null 2>&1  # 端口流量狗Webhook通知" >> "$temp_cron" ;;
-        esac
-    fi
-
-    crontab "$temp_cron"
-    rm -f "$temp_cron"
-}
+setup_telegram_notification_cron() { sync_dog_cron; }
+setup_webhook_notification_cron() { sync_dog_cron; }
 
 select_notification_interval() {
     echo "请选择状态通知发送间隔:" >&2
     echo "1. 1分钟   2. 15分钟  3. 30分钟  4. 1小时" >&2
     echo "5. 2小时   6. 6小时   7. 12小时  8. 24小时" >&2
-    read -p "请选择(回车默认1小时) [1-8]: " interval_choice >&2
+    read -r -p "请选择(回车默认1小时) [1-8]: " interval_choice >&2
 
     local interval="1h"
     case $interval_choice in
@@ -3586,80 +3707,22 @@ select_notification_interval() {
     echo "$interval"
 }
 
-remove_telegram_notification_cron() {
-    local temp_cron=$(mktemp)
-    crontab -l 2>/dev/null | grep -v "# 端口流量狗Telegram通知" > "$temp_cron" || true
-    crontab "$temp_cron"
-    rm -f "$temp_cron"
-}
-
-remove_webhook_notification_cron() {
-    local temp_cron=$(mktemp)
-    crontab -l 2>/dev/null | grep -v "# 端口流量狗Webhook通知" > "$temp_cron" || true
-    crontab "$temp_cron"
-    rm -f "$temp_cron"
-}
-
-remove_restore_cron() {
-    local temp_cron=$(mktemp)
-    crontab -l 2>/dev/null | grep -v "# 端口流量狗开机自恢复" > "$temp_cron" || true
-    crontab "$temp_cron"
-    rm -f "$temp_cron"
-}
-
-export_notification_functions() {
-    export -f setup_telegram_notification_cron
-    export -f setup_webhook_notification_cron
-    export -f select_notification_interval
-}
-
-setup_port_auto_reset_cron() {
-    local port="$1"
-    local script_path="$CRON_SCRIPT"
-    local temp_cron=$(mktemp)
-
-    filter_reset_cron "$port" > "$temp_cron" || { rm -f "$temp_cron"; return 1; }
-
-    local quota_enabled=$(jq -r ".ports.\"$port\".quota.enabled // true" "$CONFIG_FILE")
-    local monthly_limit=$(jq -r ".ports.\"$port\".quota.monthly_limit // \"unlimited\"" "$CONFIG_FILE")
-    local reset_day_raw=$(jq -r ".ports.\"$port\".quota.reset_day" "$CONFIG_FILE")
-    
-    if [ "$quota_enabled" = "true" ] && [ "$monthly_limit" != "unlimited" ] && [ "$reset_day_raw" != "null" ]; then
-        local reset_day="${reset_day_raw:-1}"
-        local dom=$reset_day
-        if (( reset_day > 28 )); then dom=28-31; fi
-        echo "5 0 $dom * * $script_path --reset-port $port scheduled >/dev/null 2>&1  # 端口流量狗自动重置端口$port" >> "$temp_cron"
-    fi
-
-    crontab "$temp_cron" || { rm -f "$temp_cron"; return 1; }
-    rm -f "$temp_cron"
-}
-
-# 精确匹配监控项；例如调整 80 不能移除 8080 或 80,443 的任务。
-filter_reset_cron() {
-    crontab -l 2>/dev/null | awk -v port="$1" '
-        $0 !~ ("端口流量狗自动重置端口" port "([[:space:]]|$)|port-traffic-dog.*--reset-port " port "([[:space:]]|$)")'
-}
-
-remove_port_auto_reset_cron() {
-    local port="$1"
-    local temp_cron=$(mktemp)
-
-    filter_reset_cron "$port" > "$temp_cron" || { rm -f "$temp_cron"; return 1; }
-
-    crontab "$temp_cron" || { rm -f "$temp_cron"; return 1; }
-    rm -f "$temp_cron"
-}
+setup_port_auto_reset_cron() { sync_dog_cron; }
+remove_port_auto_reset_cron() { sync_dog_cron; }
 
 format_status_message() {
     local server_name="${1:-$(hostname)}"  # 接受服务器名称参数
-    local timestamp=$(get_beijing_time '+%Y-%m-%d %H:%M:%S')
+    local timestamp
+    timestamp=$(get_beijing_time '+%Y-%m-%d %H:%M:%S')
     local notification_icon="🔔"
-    local active_ports=($(get_monitored_ports))
+    local -a active_ports
+    mapfile -t active_ports < <(get_monitored_ports)
     local port_count=${#active_ports[@]}
-    local daily_total=$(get_daily_total_traffic)
+    local daily_total
+    daily_total=$(get_daily_total_traffic)
 
-    local message="<b>${notification_icon} 端口流量狗 v${SCRIPT_VERSION}</b> | ⏰ ${timestamp}
+    local message
+    message="<b>${notification_icon} 端口流量狗 v${SCRIPT_VERSION}</b> | ⏰ ${timestamp}
 项目开源:<code>https://github.com/MavisTok/realm-xwPF-ZDY</code>
 一只轻巧的'守护犬'，时刻守护你的端口流量 | 快捷命令: dog
 ---
@@ -3675,13 +3738,17 @@ $(format_vps_traffic_line "plain")
 
 format_text_status_message() {
     local server_name="${1:-$(hostname)}"
-    local timestamp=$(get_beijing_time '+%Y-%m-%d %H:%M:%S')
+    local timestamp
+    timestamp=$(get_beijing_time '+%Y-%m-%d %H:%M:%S')
     local notification_icon="🔔"
-    local active_ports=($(get_monitored_ports))
+    local -a active_ports
+    mapfile -t active_ports < <(get_monitored_ports)
     local port_count=${#active_ports[@]}
-    local daily_total=$(get_daily_total_traffic)
+    local daily_total
+    daily_total=$(get_daily_total_traffic)
 
-    local message="${notification_icon} 端口流量狗 v${SCRIPT_VERSION} | ⏰ ${timestamp}
+    local message
+    message="${notification_icon} 端口流量狗 v${SCRIPT_VERSION} | ⏰ ${timestamp}
 项目开源: https://github.com/MavisTok/realm-xwPF-ZDY
 一只轻巧的'守护犬'，时刻守护你的端口流量 | 快捷命令: dog
 ---
@@ -3697,13 +3764,17 @@ $(format_port_list "message")
 
 format_markdown_status_message() {
     local server_name="${1:-$(hostname)}"
-    local timestamp=$(get_beijing_time '+%Y-%m-%d %H:%M:%S')
+    local timestamp
+    timestamp=$(get_beijing_time '+%Y-%m-%d %H:%M:%S')
     local notification_icon="🔔"
-    local active_ports=($(get_monitored_ports))
+    local -a active_ports
+    mapfile -t active_ports < <(get_monitored_ports)
     local port_count=${#active_ports[@]}
-    local daily_total=$(get_daily_total_traffic)
+    local daily_total
+    daily_total=$(get_daily_total_traffic)
 
-    local message="**${notification_icon} 端口流量狗 v${SCRIPT_VERSION}** | ⏰ ${timestamp}
+    local message
+    message="**${notification_icon} 端口流量狗 v${SCRIPT_VERSION}** | ⏰ ${timestamp}
 项目开源: \`https://github.com/MavisTok/realm-xwPF-ZDY\`
 一只轻巧的'守护犬'，时刻守护你的端口流量 | 快捷命令: dog
 ---
@@ -3718,15 +3789,17 @@ $(format_port_list "markdown")
 }
 
 log_notification() {
-    local message="$1"
-    local timestamp=$(get_beijing_time '+%Y-%m-%d %H:%M:%S')
+    local message
+    message="$1"
+    local timestamp
+    timestamp=$(get_beijing_time '+%Y-%m-%d %H:%M:%S')
     local log_file="$CONFIG_DIR/logs/notification.log"
 
     mkdir -p "$(dirname "$log_file")"
 
     echo "[$timestamp] $message" >> "$log_file"
 
-    if [ -f "$log_file" ] && [ $(wc -l < "$log_file") -gt 1000 ]; then
+    if [ -f "$log_file" ] && [ "$(wc -l < "$log_file")" -gt 1000 ]; then
         tail -n 500 "$log_file" > "${log_file}.tmp"
         mv "${log_file}.tmp" "$log_file"
     fi
@@ -3738,6 +3811,7 @@ send_status_notification() {
 
     local telegram_script="${SCRIPT_PATH%/*}/notifications/telegram.sh"
     if [ -f "$telegram_script" ]; then
+        # shellcheck source=notifications/telegram.sh
         source "$telegram_script"
         total_count=$((total_count + 1))
         if telegram_send_status_notification; then
@@ -3747,6 +3821,7 @@ send_status_notification() {
 
     local webhook_script="${SCRIPT_PATH%/*}/notifications/webhook.sh"
     if [ -f "$webhook_script" ]; then
+        # shellcheck source=notifications/webhook.sh
         source "$webhook_script"
         total_count=$((total_count + 1))
         if webhook_send_status_notification; then
@@ -3797,9 +3872,11 @@ dog_security() (
         flock -w 5 17 || { echo '其他安全操作进行中，请稍后重试。' >&2; return 1; }
     fi
     case ${1:-status} in
+        --allow-private-proxy) mkdir -m 700 "$CONFIG_DIR/.allow-private-proxy" ;;
+        --deny-private-proxy) rmdir "$CONFIG_DIR/.allow-private-proxy" ;;
         lock)
             [[ -d $marker ]] || mkdir -m 700 "$marker" || return 1
-            echo '已锁定本机 Telegram 收发和流量狗设备代理。已开始的任务可能继续执行。'
+            echo '已锁定本机 Webhook、Telegram 收发和流量狗设备代理。已开始的任务可能继续执行。'
             log_notification '本机已锁定远程管理' ;;
         unlock)
             [[ -d $marker && ! -L $marker ]] || { echo '未锁定或锁目录异常。'; return 1; }
@@ -3934,6 +4011,7 @@ main() {
                 exit 0 ;;
             --telegram-poll)
                 [ -f "$TELEGRAM_CONTROL" ] && [ -f "$CONFIG_FILE" ] || exit 1
+                # shellcheck source=notifications/telegram-control.sh
                 source "$TELEGRAM_CONTROL"
                 tg_poll
                 exit 0
@@ -3943,6 +4021,7 @@ main() {
                 python3 -I -B "$helper" restore
                 collect_vps_traffic
                 if [ -f "$telegram_script" ]; then
+                    # shellcheck source=notifications/telegram.sh
                     source "$telegram_script"
                     telegram_send_status_notification
                 fi
@@ -3954,6 +4033,7 @@ main() {
                 collect_vps_traffic
                 save_traffic_data
                 if [ -f "$webhook_script" ]; then
+                    # shellcheck source=notifications/webhook.sh
                     source "$webhook_script"
                     webhook_send_status_notification
                 fi

@@ -1,141 +1,61 @@
 name: Update Realm Version
-
 on:
   schedule:
-    - cron: "0 * * * *" # 每小时运行一次
-  workflow_dispatch: # 支持手动触发
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
 
 jobs:
-  update-realm-version:
+  update:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Get latest realm version
-        id: get-version
-        run: |
-          set -e
-          # 获取最新版本，v*.*.*格式
-          echo "正在获取realm最新版本..."
-          LATEST_RAW=$(curl -s --connect-timeout 10 --max-time 30 \
-            "https://api.github.com/repos/zhboner/realm/releases/latest" | \
-            jq -r '.tag_name // empty')
-          # 检查API调用是否成功
-          if [ -z "$LATEST_RAW" ]; then
-            echo "❌ GitHub API调用失败，跳过本次检查"
-            echo "skip=true" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-          # 验证版本号格式 v*.*.*
-          if [[ ! "$LATEST_RAW" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "❌ 版本号格式不符合v*.*.*，跳过: $LATEST_RAW"
-            echo "skip=true" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          echo "✅ 检测到最新版本: $LATEST_RAW"
-          echo "latest_version=$LATEST_RAW" >> $GITHUB_OUTPUT
-
-          # 从脚本中提取当前版本号
-          CURRENT_VERSION=""
-          if [ -f "lib/core.sh" ]; then
-            CURRENT_VERSION=$(grep '^REALM_VERSION=' lib/core.sh | cut -d'"' -f2)
-          fi
-
-          if [ -z "$CURRENT_VERSION" ]; then
-            echo "❌ 无法从脚本中提取当前版本号"
-            echo "skip=true" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          echo "✅ 当前版本: $CURRENT_VERSION"
-          echo "current_version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
-
-          # 提取当前脚本版本号并计算新版本
-          CURRENT_SCRIPT_VERSION=$(grep '^SCRIPT_VERSION="' lib/core.sh | head -1 | cut -d'"' -f2)
-          if [[ "$CURRENT_SCRIPT_VERSION" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-            MAJOR=${BASH_REMATCH[1]}
-            MINOR=${BASH_REMATCH[2]}
-            PATCH=${BASH_REMATCH[3]}
-            NEW_PATCH=$((PATCH + 1))
-            NEW_SCRIPT_VERSION="v${MAJOR}.${MINOR}.${NEW_PATCH}"
-            echo "✅ 脚本版本: $CURRENT_SCRIPT_VERSION -> $NEW_SCRIPT_VERSION"
-            echo "new_script_version=$NEW_SCRIPT_VERSION" >> $GITHUB_OUTPUT
-          else
-            echo "❌ 无法解析脚本版本号格式"
-            echo "skip=true" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          # 比较版本号
-          if [ "$LATEST_RAW" = "$CURRENT_VERSION" ]; then
-            echo "🟢 版本已是最新，无需更新"
-            echo "skip=true" >> $GITHUB_OUTPUT
-          else
-            echo "✅ 需要更新: $CURRENT_VERSION -> $LATEST_RAW"
-            echo "skip=false" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Update script version
-        if: steps.get-version.outputs.skip == 'false'
-        id: update
-        run: |
-          set -e
-          LATEST_VERSION="${{ steps.get-version.outputs.latest_version }}"
-          CURRENT_VERSION="${{ steps.get-version.outputs.current_version }}"
-          NEW_SCRIPT_VERSION="${{ steps.get-version.outputs.new_script_version }}"
-
-          echo "正在更新脚本版本号..."
-
-          # 备份原文件
-          cp lib/core.sh lib/core.sh.backup
-
-          # 更新REALM_VERSION变量
-          sed -i "s/^REALM_VERSION=\".*\"/REALM_VERSION=\"$LATEST_VERSION\"/" lib/core.sh
-
-          # 更新SCRIPT_VERSION变量
-          sed -i "s/^SCRIPT_VERSION=\".*\"/SCRIPT_VERSION=\"$NEW_SCRIPT_VERSION\"/" lib/core.sh
-
-          # 验证更新是否成功
-          NEW_REALM_VERSION=$(grep '^REALM_VERSION=' lib/core.sh | cut -d'"' -f2)
-          NEW_SCRIPT_VERSION_CHECK=$(grep '^SCRIPT_VERSION="' lib/core.sh | head -1 | cut -d'"' -f2)
-
-          if [ "$NEW_REALM_VERSION" != "$LATEST_VERSION" ] || [ "$NEW_SCRIPT_VERSION_CHECK" != "$NEW_SCRIPT_VERSION" ]; then
-            echo "❌ 版本号更新失败，恢复原文件"
-            mv lib/core.sh.backup lib/core.sh
-            echo "update_success=false" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          # 清理备份文件
-          rm -f lib/core.sh.backup
-
-          echo "✅ 版本号更新成功: $CURRENT_VERSION -> $LATEST_VERSION"
-          echo "✅ 脚本版本更新成功: $NEW_SCRIPT_VERSION"
-          echo "update_success=true" >> $GITHUB_OUTPUT
-
-      - name: Create Pull Request
-        if: steps.get-version.outputs.skip == 'false' && steps.update.outputs.update_success == 'true'
-        uses: peter-evans/create-pull-request@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          commit-message: "bump: 同步更新realm ${{ steps.get-version.outputs.latest_version }}"
-          title: "bump: 同步更新realm ${{ steps.get-version.outputs.latest_version }}"
-          body: |
-            自动检测到realm新版本发布
-            - 当前版本：${{ steps.get-version.outputs.current_version }}
-            - 最新版本：${{ steps.get-version.outputs.latest_version }}
-            此PR由GitHub Actions自动创建，请检查后合并。
-          branch: update-realm-${{ steps.get-version.outputs.latest_version }}
-          delete-branch: true
-      - name: Summary
-        if: always()
+          persist-credentials: false
+      - id: realm
+        shell: bash
         run: |
-          if [ "${{ steps.get-version.outputs.skip }}" = "true" ]; then
-            echo "🟢 本次检查完成，无需更新"
-          elif [ "${{ steps.update.outputs.update_success }}" = "true" ]; then
-            echo "✅ 成功创建PR，版本更新: ${{ steps.get-version.outputs.current_version }} -> ${{ steps.get-version.outputs.latest_version }}"
-          else
-            echo "❌ 更新过程中出现错误，保持原状"
-          fi
+          set -euo pipefail
+          fetch() {
+            curl -q -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+              --max-time 120 --retry 2 "$@"
+          }
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          fetch https://api.github.com/repos/zhboner/realm/releases/latest -o "$tmp/release"
+          version=$(jq -er .tag_name "$tmp/release")
+          [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          current=$(awk -F'"' '/^REALM_VERSION=/{print $2}' lib/core.sh)
+          [[ $current != "$version" ]] || exit 0
+          cp lib/core.sh "$tmp/core"
+          for arch in x86_64 aarch64 armv7 arm; do
+            abi=musl
+            if [[ $arch == arm* ]]; then abi=musleabihf; fi
+            name="realm-$arch-unknown-linux-$abi.tar.gz"
+            fetch "https://github.com/zhboner/realm/releases/download/$version/$name" -o "$tmp/asset"
+            sha=$(sha256sum "$tmp/asset" | cut -d' ' -f1)
+            jq -e --arg name "$name" --arg sha "sha256:$sha" \
+              'any(.assets[]; .name == $name and .digest == $sha)' "$tmp/release" >/dev/null
+            sed -i "s/^REALM_SHA256_$arch=.*/REALM_SHA256_$arch=\"$sha\"/" "$tmp/core"
+            grep -Fx "REALM_SHA256_$arch=\"$sha\"" "$tmp/core"
+          done
+          sed -i "s/^REALM_VERSION=.*/REALM_VERSION=\"$version\"/" "$tmp/core"
+          script=$(awk -F'"' '/^SCRIPT_VERSION=/{print $2}' "$tmp/core")
+          [[ $script =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          next="${script%.*}.$((${script##*.}+1))"
+          sed -i "s/^SCRIPT_VERSION=.*/SCRIPT_VERSION=\"$next\"/" "$tmp/core"
+          bash -n "$tmp/core"
+          cp "$tmp/core" lib/core.sh
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
+        if: steps.realm.outputs.version != ''
+        with:
+          add-paths: lib/core.sh
+          branch: update-realm-${{ steps.realm.outputs.version }}
+          title: "审核 Realm ${{ steps.realm.outputs.version }} 及四个架构的 SHA256"
+          commit-message: "Update Realm ${{ steps.realm.outputs.version }} and checksums"
+          body: 请独立检查上游发布、版本及各架构摘要，确认后再合并。
+          delete-branch: true
