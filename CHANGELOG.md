@@ -1,5 +1,14 @@
 # 端口流量狗更新日志
 
+## 1.9.0
+
+- 新增 `dog security status`、`lock`、`unlock` 和 `ids`。可从本机暂停 Telegram 收发及设备代理，解锁时清除旧面板。
+- 推送和双向管理统一要求 HTTPS，关闭链接预览，启用消息保护。分开限制访客、授权用户和管理员的请求频率。
+- 收紧配置和专用密钥权限，限制 SSH 代理请求时长、大小与并发，激活临时密钥时复核有效期。
+- 升级前请将 HTTP 推送地址换成可信 HTTPS。`/reset` 和 `/delete` 改为按钮确认，文字 `CONFIRM` 不再直接执行。
+
+[安全防护与紧急锁定](docs/port-traffic-dog-README.md#security)
+
 ## 1.8.0
 
 - 新增 `dog upgrade`。管理员可用 `/update` 升级主控机，或用 `/update hk` 升级指定设备。`/version` 显示版本与最近一次后台任务的状态。

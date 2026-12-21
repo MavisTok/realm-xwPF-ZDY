@@ -1,4 +1,6 @@
 #!/bin/bash
+# shellcheck source=notifications/telegram-http.sh
+source "$(dirname "${BASH_SOURCE[0]}")/telegram-http.sh"
 # 由 port-traffic-dog.sh 加载；与定时推送独立，只接受指定用户的私聊。
 # shellcheck source=notifications/telegram-menu.sh
 source "$(dirname "${BASH_SOURCE[0]}")/telegram-menu.sh"
@@ -10,16 +12,15 @@ source "$(dirname "${BASH_SOURCE[0]}")/telegram-node.sh"
 tg_api() {
     local method=$1
     shift
-    # 不把包含 Token 的 URL 放进 curl 的进程参数，不跟随重定向。
-    curl -q -s --connect-timeout 5 --max-time 30 --config - "$@" \
-        <<< "url = \"${tg_host}/bot${tg_token}/${method}\""
+    tg_http "$tg_host" "$tg_token" "$method" 30 "$@"
 }
 
 tg_credentials() {
-    tg_token=$(jq -er '.notifications.telegram.bot_token' "$CONFIG_FILE") || return 1
-    tg_host=$(jq -er '.notifications.telegram.api_host // "https://api.telegram.org"' "$CONFIG_FILE") || return 1
+    # 同一次读取取得 Token 和地址，避免配置切换时把旧凭据发到新地址。
+    IFS=$'\t' read -r tg_token tg_host < <(jq -er '.notifications.telegram |
+        [.bot_token, (.api_host // "https://api.telegram.org")] | @tsv' "$CONFIG_FILE") || return 1
     tg_host=${tg_host%/}
-    [[ $tg_token =~ ^[0-9]+:[A-Za-z0-9_-]+$ && $tg_host =~ ^https://[a-zA-Z0-9._:/-]+$ ]]
+    [[ $tg_token =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] && tg_https_host "$tg_host"
 }
 
 tg_configure_control() {
@@ -34,6 +35,10 @@ tg_configure_control() {
         1) ;;
         *) return 0 ;;
     esac
+    if [[ -e $CONFIG_DIR/.remote-locked ]]; then
+        echo '远程管理已锁定。请先检查 dog security status，解锁后再授权。'
+        return 1
+    fi
     if ! tg_credentials; then
         echo '请先配置 Telegram Bot 和受信任的 HTTPS API Host。'
         return 1
@@ -204,7 +209,7 @@ tg_port_key() {
 }
 
 tg_command() {
-    local text=$1 cmd target value port server
+    local text=$1 confirmed=${2:-} cmd target value port server
     local ports=()
     read -r cmd target value <<< "$text"
     case $cmd in
@@ -248,10 +253,7 @@ tg_command() {
             fi ;;
         /expiry) validate_expiry_date "$value" || { echo '请输入有效日期 YYYY-MM-DD 或 0。'; return; } ;;
         /reset|/delete)
-            if [ "$value" != CONFIRM ]; then
-                echo "此操作会清零 $port 的统计，删除监控还会解除限制。确认请发送："
-                echo "$cmd $port CONFIRM"; return
-            fi ;;
+            [[ $confirmed == button ]] || { echo '请使用面板按钮确认。'; return; } ;;
     esac
     if [ "$cmd" != /remark ]; then
         get_nft_table_dump || return 1
@@ -293,7 +295,9 @@ tg_poll() (
     umask 077
     export LC_ALL=C.UTF-8
     local tg_token tg_host tg_admin tg_since offset response update id wait_time
-    local deadline=$((SECONDS + 54))
+    local deadline=$((SECONDS + 54)) batch guard
+    guard="$(dirname "${BASH_SOURCE[0]}")/telegram_guard.py"
+    [[ ! -e $CONFIG_DIR/.remote-locked ]] || exit 0
     exec 18>"$CONFIG_DIR/.telegram.lock"
     flock -n 18 || exit 0
     tg_credentials || exit 1
@@ -308,16 +312,17 @@ tg_poll() (
     read -r tg_admin tg_since offset < <(jq -er '.notifications.telegram.control | select(.enabled == true)
         | [.admin_id,.since,.offset] | @tsv' "$CONFIG_FILE") || exit 0
     [[ $tg_admin =~ ^[1-9][0-9]{0,15}$ && $tg_since =~ ^[0-9]+$ && $offset =~ ^[0-9]+$ ]] || exit 1
-    while (( SECONDS < deadline )); do
+    while (( SECONDS < deadline )) && [[ ! -e $CONFIG_DIR/.remote-locked ]]; do
         wait_time=$((deadline - SECONDS))
         if (( wait_time > 20 )); then wait_time=20; fi
         if ! response=$(tg_api getUpdates -d "offset=$offset" -d "timeout=$wait_time" -d limit=20 -d 'allowed_updates=["message","callback_query"]') ||
-            ! jq -e '.ok == true and (.result|type) == "array"' >/dev/null <<< "$response"; then
+            ! batch=$(python3 -I -B "$guard" "$CONFIG_DIR" <<< "$response"); then
             log_notification 'Telegram 轮询失败，请检查网络、Token、Webhook 或其他轮询实例。'
             exit 1
         fi
-        while IFS= read -r update; do
-            id=$(jq -er '.update_id' <<< "$update") || exit 1
+        while IFS=$'\t' read -r id update; do
+            [[ -n $id ]] || continue
+            [[ ! -e $CONFIG_DIR/.remote-locked ]] || exit 0
             [[ $id =~ ^[0-9]{1,15}$ ]] || exit 1
             (( id >= offset )) || continue
             # 在执行前持久化游标，崩溃或回复丢失也不会重复清零。锁内同时复核授权。
@@ -325,6 +330,7 @@ tg_poll() (
                 select(.notifications.telegram.control | .enabled == true and .admin_id == $admin and .since == $since and .offset == $old)
                 | .notifications.telegram.control |= (.offset = $next | .last_update = (now | floor))' || exit 0
             offset=$((id+1))
+            [[ $update != - ]] || continue
             if ! tg_dispatch "$update" "$id"; then
                 log_notification "Telegram 面板处理失败 (update $id)"
                 # 非管理员请求的错误不应发往管理员私聊。
@@ -332,7 +338,7 @@ tg_poll() (
                     tg_reply '处理或回复失败，请发送 /menu 核对状态，勿重复执行修改。' || true
                 fi
             fi
-        done < <(jq -c '.result[]' <<< "$response")
+        done <<< "$batch"
         jq -e --argjson since "$tg_since" '.notifications.telegram.control | .enabled == true and .since == $since' "$CONFIG_FILE" >/dev/null || exit 0
     done
 )

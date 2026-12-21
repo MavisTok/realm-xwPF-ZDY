@@ -3,6 +3,9 @@ import fcntl
 import hashlib
 import ipaddress
 import json
+import os
+import select
+import time
 from pathlib import Path
 import re
 import secrets
@@ -99,6 +102,41 @@ def agent(request, forced_key=None, pending=False):
     return realm.handle(action, args, expected)
 
 
+def read_line(stream, limit, deadline):
+    data = bytearray()
+    while len(data) <= limit:
+        left = deadline - time.monotonic()
+        require(left > 0 and select.select([stream], [], [], left)[0], '设备通信超时。')
+        block = os.read(stream.fileno(), min(65536, limit + 1 - len(data)))
+        if not block:
+            break
+        data.extend(block)
+        if b'\n' in block:
+            break
+    require(0 < len(data) <= limit, '设备消息为空或过长。')
+    return data
+
+
+def ssh_request(argv, payload, timeout):
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            proc.stdin.write(payload)
+            proc.stdin.close()
+            data = read_line(proc.stdout, 1024 * 1024, deadline)
+            proc.stdout.close()
+            if proc.wait(timeout=max(0, deadline - time.monotonic())):
+                raise OSError('SSH failed')
+            return data
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def remote_allowed():
+    require(not os.path.lexists(DOG / '.remote-locked'), '该机已锁定远程管理，请在服务器检查 dog security。')
+
+
 def call(device, action, args=None, expected='preview'):
     request = [action, args or [], expected, device.get('machine', '') if device else machine()]
     if not device:
@@ -114,22 +152,24 @@ def call(device, action, args=None, expected='preview'):
         require(re.fullmatch(HOST, host), 'SSH 主机无效。')
     ssh = ['ssh', '-T', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oConnectTimeout=5',
            '-oClearAllForwardings=yes', '-oForwardAgent=no', '-oForwardX11=no', '-oControlPath=none',
-           '-oUpdateHostKeys=no', '-oPermitLocalCommand=no', '-l', 'root']
+           '-oUpdateHostKeys=no', '-oPermitLocalCommand=no', '-oPreferredAuthentications=publickey',
+           '-oPasswordAuthentication=no', '-oKbdInteractiveAuthentication=no', '-l', 'root']
     if device.get('key_id'):
         ssh.extend(pairing.options(DOG, device['key_id']))
     if port:
         ssh.extend(['-p', str(node.port_number(port))])
     ssh.extend(['--', host, '/usr/local/bin/dog --device-agent'])
     try:
-        proc = subprocess.run(ssh, input=json.dumps(request).encode() + b'\n', capture_output=True,
-                              timeout=35 if expected != 'preview' else 12, check=True)
-        response = json.loads(proc.stdout)
+        response = json.loads(ssh_request(ssh, json.dumps(request).encode() + b'\n',
+                                          35 if expected != 'preview' else 12))
+        require(isinstance(response, dict), '设备回复格式错误。')
         if 'error' in response:
             if action in (*upgrade.TASKS, 'version', 'edit') and response['error'] == '未知设备操作。':
                 raise Refused('目标机版本过旧，请先在该机执行 dog update --dog-only。')
             raise Refused(clean(response['error']))
+        require(isinstance(response.get('result'), dict), '设备回复格式错误。')
         return response['result']
-    except (ValueError, OSError, KeyError, subprocess.SubprocessError) as error:
+    except (ValueError, OSError, KeyError, RecursionError, subprocess.SubprocessError) as error:
         raise Refused('设备连接失败，请检查 SSH 主机密钥、授权和 dog 版本。若已确认操作，请先刷新核对结果。') from error
 
 
@@ -456,17 +496,27 @@ def main(mode, *args):
         return
     try:
         if mode == '--device-agent':
-            line = sys.stdin.buffer.readline(2049)
-            require(len(line) <= 2048, '请求过长。')
-            response = {'result': agent(json.loads(line), args[0] if args else None, len(args) > 1)}
+            remote_allowed()
+            line = read_line(sys.stdin.buffer, 2048, time.monotonic() + 5)
+            request = json.loads(line)
+            require(isinstance(request, list) and len(request) == 4, '请求格式无效。')
+            # 每台机器一次只处理一条入站管理请求，慢客户端不占执行锁。
+            with (DOG / '.agent.lock').open('a') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise Refused('设备正忙，请稍后重试。') from None
+                remote_allowed()
+                response = {'result': agent(request, args[0] if args else None, len(args) > 1)}
         elif mode == 'panel':
+            remote_allowed()
             actor, since, *command = args
             ctl = read(DOG / 'config.json')['notifications']['telegram']['control']
             require(ctl['enabled'] and ctl['admin_id'] == actor and ctl['since'] == int(since), '需要管理员权限。')
             response = render(*command)
         else:
             sys.exit(1)
-    except (Refused, OSError, ValueError, KeyError, IndexError, AttributeError, TypeError, subprocess.SubprocessError) as error:
+    except (Refused, OSError, ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError, subprocess.SubprocessError) as error:
         message = str(error) if isinstance(error, Refused) else ERROR
         if mode == '--device-agent':
             response = {'error': message}

@@ -202,6 +202,12 @@ tg_run_input() {
     case $cmd in
         /start|/menu|/cancel) tg_home; return ;;
         /help) tg_panel "$(tg_help)" '[[["🏠 主页","home"]]]'; return ;;
+        /list|/status) tg_ports_page "${cmd#/}" 0; return ;;
+        /delete|/reset)
+            if [[ ${2:-} != button ]] && port=$(tg_port_key "$target") &&
+                jq -e --arg p "$port" '.ports[$p]' "$CONFIG_FILE" >/dev/null; then
+                tg_warning "${cmd#/}" "$port"; return
+            fi ;;
         /devices) tg_device_panel list; return ;;
         /adddevice)
             if [[ -z $target ]]; then tg_device_panel guide
@@ -236,7 +242,7 @@ tg_run_input() {
             tg_node_manage "${cmd#/}" "$target"; return ;;
         /node|/move) tg_node_preview "$target" "$rest"; return ;;
     esac
-    reply=$(tg_command "$text") || return 1
+    reply=$(tg_command "$text" "${2:-}") || return 1
     case $cmd in
         /port|/add|/quota|/rate|/expiry|/remark|/reset|/delete)
             if [[ $target == 00 && $cmd == /port ]]; then port=00; else port=$(tg_port_key "$target") || port=''; fi
@@ -265,7 +271,7 @@ tg_route() {
         port) tg_run_input "/port $arg" ;;
         ask) tg_prompt "$arg" "$port" ;;
         warn) tg_warning "$arg" "$port" ;;
-        confirm) tg_run_input "/$arg $port CONFIRM" ;;
+        confirm) tg_run_input "/$arg $port" button ;;
         set) tg_run_input "/$arg $port $value" ;;
         notify) tg_notifications "$arg" ;;
         nodes) tg_nodes "$arg" "$port" ;;
@@ -287,6 +293,7 @@ tg_route() {
 
 tg_dispatch() {
     local update=$1 tg_rev=$2 tg_mid='' text query data rev slot action op target reply_to tg_actor
+    [[ ! -e $CONFIG_DIR/.remote-locked ]] || return 0
     tg_actor=$(jq -er '(.callback_query.from.id // .message.from.id) | select(type=="number") | tostring' <<< "$update") || return 0
     [[ $tg_actor =~ ^[1-9][0-9]{0,15}$ ]] || return 0
     # get_nft_table_dump 通过 Bash 动态作用域读写该缓存；刷新时不复用上一页快照。
@@ -313,6 +320,7 @@ tg_dispatch() {
             return 0
         }
         tg_api answerCallbackQuery -d "callback_query_id=$query" >/dev/null || true
+        [[ ! -e $CONFIG_DIR/.remote-locked ]] || return 0
         # 写操作只从已经绑定用户、消息和版本的服务端按钮进入，绝不解析聊天中的确认串。
         if [[ $action == 'nodeask '* || $action == 'nodeapply '* ]]; then
             tg_node_callback "$action" "$rev"; return
@@ -320,6 +328,10 @@ tg_dispatch() {
         if [[ $tg_actor != "$tg_admin" ]]; then tg_viewer "$action"; return; fi
     else
         text=$(tg_message "$update" "$tg_actor") || return 0
+        if [[ $tg_actor != "$tg_admin" && $text != /id && $text != /start ]] &&
+            ! jq -e --arg actor "$tg_actor" '.notifications.telegram.control.viewers[$actor].ports | length > 0' "$CONFIG_FILE" >/dev/null; then
+            return 0
+        fi
         if [[ $text == /id ]]; then tg_reply "你的 Telegram ID：$tg_actor" "$tg_actor"; return; fi
         if [[ $tg_actor != "$tg_admin" ]]; then
             if [[ $text != /* ]]; then

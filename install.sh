@@ -60,8 +60,8 @@ download() {
 deploy() {
     local src file backup old='' command_path
     src=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-    for file in "$base" "$base/releases" "$base/backups" "$config" "$config/config.json"; do
-        [[ ! -L $file ]] || die "拒绝使用符号链接 $file"
+    for file in "$base" "$base/releases" "$base/backups" "$config" "$config/config.json" "$config/devices.json"; do
+        [[ ! -L $file && ( ! -e $file || -O $file ) ]] || die "拒绝使用链接或非 root 所有的路径 $file"
     done
     install -d -m 700 "$base" "$base/releases" "$base/backups"
     mkdir -p /usr/local/bin
@@ -80,7 +80,7 @@ deploy() {
     fi
     stage=$(mktemp -d "$base/releases/dog.XXXXXXXX")
     mkdir "$stage/notifications"
-    for file in install.sh port-traffic-dog.sh notifications/{install-singbox,telegram,telegram-control,telegram-menu,telegram-node,telegram-users,webhook}.sh notifications/{maintenance,singbox_node,device,realm_control,pairing,upgrade}.py; do
+    for file in install.sh port-traffic-dog.sh notifications/{install-singbox,telegram,telegram-http,telegram-control,telegram-menu,telegram-node,telegram-users,webhook}.sh notifications/{maintenance,singbox_node,device,realm_control,pairing,upgrade,telegram_guard}.py; do
         [[ -s $src/$file && ! -L $src/$file ]] || die "缺少模块 $file"
         install -m 700 "$src/$file" "$stage/$file"
         case $file in

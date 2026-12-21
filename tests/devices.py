@@ -146,8 +146,7 @@ class Devices(unittest.TestCase):
 
     def test_registry_rebinding(self):
         result = dict(result=dict(machine='b'*64, host='sg', realm='missing', ports=1, gib=0))
-        with patch.object(d.subprocess, 'run', return_value=subprocess.CompletedProcess(
-                [], 0, stdout=json.dumps(result).encode())) as run:
+        with patch.object(d, 'ssh_request', return_value=json.dumps(result).encode()) as run:
             d.manage('add', 'hk', 'example.org', '2202')
             old = d.registry()['hk']['binding']
             d.render('info', 'hk')
@@ -155,7 +154,7 @@ class Devices(unittest.TestCase):
             self.assertIn('-oStrictHostKeyChecking=yes', argv)
             self.assertIn('-oBatchMode=yes', argv)
             self.assertEqual(argv[-1], '/usr/local/bin/dog --device-agent')
-            self.assertEqual(json.loads(run.call_args.kwargs['input'])[-1], 'b'*64)
+            self.assertEqual(json.loads(run.call_args.args[1])[-1], 'b'*64)
             d.manage('remove', 'hk')
             d.manage('add', 'hk', 'example.net')
             with self.assertRaises(Refused):

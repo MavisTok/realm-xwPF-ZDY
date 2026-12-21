@@ -5,7 +5,7 @@
 <h1 align="center">端口流量狗 · Port Traffic Dog</h1>
 
 <p align="center">
-  <a href="#upgrade">安装与升级</a> · <a href="#telegram-control">启用 Telegram</a> · <a href="#devices">多设备</a> · <a href="#realm-control">Realm</a> · <a href="#access">用户授权</a> · <a href="#nodes">管理节点</a> · <a href="#commands">命令速查</a>
+  <a href="#upgrade">安装与升级</a> · <a href="#telegram-control">启用 Telegram</a> · <a href="#security">安全防护</a> · <a href="#devices">多设备</a> · <a href="#realm-control">Realm</a> · <a href="#access">用户授权</a> · <a href="#nodes">管理节点</a> · <a href="#commands">命令速查</a>
 </p>
 
 端口流量狗使用 nftables 和 tc 统计流量、管理配额和限制带宽。增强版支持在终端和 Telegram 私聊中管理 233boy/sing-box 直连节点。
@@ -78,7 +78,7 @@
 ### 首次安装或从旧版迁移
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash
+curl -q -fsSL --proto =https --proto-redir =https https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash
 ```
 
 安装后执行 `dog`。主菜单 **8** 管理节点，**7 → 3** 配置 Telegram 私聊管理。原有管理员升级后可操作已登记设备、升级程序、增删节点及安装和管理 Realm，请预先核对授权。
@@ -89,7 +89,7 @@ curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/instal
 - 只安装监控时使用下列命令。以后执行 `dog update --dog-only` 跳过 233boy。进入本机菜单 **6** 或 **8** 会检测并补装。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash -s -- --dog-only
+curl -q -fsSL --proto =https --proto-redir =https https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash -s -- --dog-only
 ```
 
 ### 日常更新
@@ -157,10 +157,10 @@ bash install.sh --local
 
 ### 2. 获取Chat ID
 
-1. 将机器人添加到群组或私聊
-2. 发送任意消息给机器人
-3. 访问 `https://api.telegram.org/bot<TOKEN>/getUpdates`
-4. 从返回结果中找到chat_id
+1. 在主控的 root 终端执行 `dog security ids`，把显示的随机命令私聊发给自己的新机器人。
+2. 回到终端输入 Token，输入时不回显。程序从官方 API 查找匹配的消息，只显示数字 ID，不保存这次输入的 Token。请勿将含 Token 的网址粘贴到浏览器。
+3. 若需要群通知，单独运行一次 `dog security ids`，把新的命令发到机器人所在的目标群。请勿在群里发送个人查询码。群 ID 只能用于推送。
+4. 已开启双向管理时直接私聊发送 `/id`。其他机器正在轮询或已启用 Telegram Webhook 时，请勿并行查询。
 
 ### 3. 配置通知
 
@@ -172,14 +172,14 @@ bash install.sh --local
 - Bot Token
 - Chat ID
 - 服务器名称
-- Telegram API Host（可选，中转机连不上 api.telegram.org 时填反代/镜像地址，直连回车跳过）
+- Telegram API Host 默认回车使用官方 HTTPS 服务。仅在确有需要时使用自己控制的 HTTPS 反代
 - 状态通知(可选间隔：1分钟到24小时)
-- 邀请自己的机器人到群组,然后在输入ID那里输入群组ID就可以在群组通知，，输入个人ID就个人通知
+- 建议将全量通知发给管理员个人。配置群号后，群成员能看到全部端口和备注。
 
 <a id="telegram-control"></a>
 ### 4. 启用双向管理（可选）
 
-1. 使用**专用机器人**，先私聊发送 `/start`。在启用之前查 `getUpdates`，确认自己私聊消息中的 `message.from.id`（正整数）。不要使用群号、用户名或机器人 ID。不要分享 Bot Token 或含 Token 的地址。
+1. 使用**专用机器人**，按上面的步骤确认自己的个人 ID（正整数）。不要使用群号、用户名或机器人 ID。不要分享 Bot Token 或含 Token 的地址。
 2. 在服务器主菜单选择 **7. 通知管理 → 3. Telegram 双向端口管理 → 1. 授权/更换管理员并开启**，填写个人 ID 并确认。只有一个管理员可管理全部设置，可另行分配查询和自助换端口权限。推送 Chat ID 可以仍是群号。若只需管理，可在“Telegram机器人通知 → 通知设置管理”中关闭状态推送。
 3. 等到下一分钟，私聊机器人发送 `/start` 或 `/menu`，打开按钮面板。已有双向管理用户更新后等待下一轮轮询即可，无需重新授权。
 
@@ -190,6 +190,28 @@ bash install.sh --local
 - **清零流量 / 删除监控**：核对目标端口，在确认页点击「确认执行」才生效。取消不会更改数据。
 - **通知设置**：可开关定时推送、修改间隔；推送目标仍为服务器配置的 Chat ID，可能是群组。关闭推送不会关闭私聊管理。
 - **面板有效期**：仅最近一次展示的面板可用，5 分钟内有效。输入时可直接发送消息，或回复当前提示。发送 `/cancel` 放弃输入并返回主页。旧按钮、重复确认或已变更目标的确认会失效，请用 `/menu` 重新打开。
+
+<a id="security"></a>
+### 安全防护与紧急锁定
+
+主控和被管机都需要升级到 **1.9.0**。在每台服务器的 root 终端执行，锁定只作用于当前机器。
+
+| 命令 | 作用 |
+| --- | --- |
+| `dog security status` | 查看锁定状态、管理员、API 类型、群推送配置及累计过滤和限流数量 |
+| `dog security lock` | 暂停本机 Telegram 轮询、回复、定时推送和流量狗 SSH 设备代理。断网可用，重启和升级后保持锁定 |
+| `dog security unlock` | 清除旧面板和待输入状态，保留用户授权。按消息时间跳过锁定期间的文字指令，下一轮请发送 `/menu` |
+
+**发现异常时**，先在主控执行 `dog security lock`。如果怀疑主控或 SSH 密钥泄露，也在相关目标机本地锁定，检查并撤销异常密钥。核对管理员、用户、设备和转发规则。Bot Token 泄露时在 [@BotFather](https://t.me/BotFather) 撤销旧 Token，重新配置并授权。新授权需要联网，请在确认旧凭据已失效、服务器可信后解锁并完成授权。
+
+锁定期间已有转发、监控、普通 SSH 登录和本机终端管理继续可用。已经发出的请求及已启动的任务可能继续执行。锁定不会撤销密钥、修改 sshd 或防火墙，也不会停止其他通知渠道。解锁前请校准服务器时间。
+
+**默认保护**
+
+- 机器人仅通过 HTTPS 连接，要求 TLS 1.2 及以上版本、验证证书、不跟随重定向。旧的 HTTP 推送地址需改为 HTTPS。反代仍能读取 Token 和消息并伪造指令，请优先用官方地址。
+- 新发消息启用 [Telegram 内容保护](https://core.telegram.org/bots/api#sendmessage)，限制转发和保存，关闭链接预览。接入命令仍有专用复制按钮。不要在聊天中传递密码、私钥或 Token。
+- 消息和按钮按最近 60 秒计数。管理员独立 60 次，授权用户每人 15 次且合计 60 次。未授权用户只响应 `/id` 和 `/start`，每人 2 次且合计 6 次。超限消息直接跳过，请等一分钟再试。过滤数也包含过期消息和不支持的消息类型。
+- SSH 设备连接只用公钥，校验主机身份。专用密钥目录和文件仅限 root 访问。代理每次只处理一个请求，读取请求限 5 秒、2 KiB，主控接收设备回复限 1 MiB。
 
 <a id="devices"></a>
 #### 一个机器人接入多台服务器
@@ -377,10 +399,10 @@ bash install.sh --local
 | `/quota 443 100GB` | 设置月配额，首次设置默认每月 1 日重置；设 `0` 取消配额及自动重置 |
 | `/rate 443 20Mbps` | 设置速率，设 `0` 取消 |
 | `/expiry 443 2030-12-31` | 按北京时间检查到期，设 `0` 取消 |
-| `/reset 443` | 提示确认；按回复追加 `CONFIRM` 才会清零计数及已用配额 |
-| `/delete 443` | 提示确认；追加 `CONFIRM` 删除监控和相关限制，保留历史日志，不删除业务服务 |
+| `/reset 443` | 点击当前面板的确认按钮清零计数及已用配额 |
+| `/delete 443` | 点击当前面板的确认按钮删除监控和相关限制，保留历史日志和业务服务 |
 
-**注意**：配额低于已用量、已过期的日期都会导致阻断，限速也会影响现有连接。不要在没有备用管理通道时对 SSH 端口设置限制。`CONFIRM` 是显式确认参数，直接带上就会执行。修改后可用 `/port` 核对配置及统计；若报告失败，应检查服务器实际的 `nftables`、`tc` 和 cron 状态，避免盲目重复重置。
+**注意**：配额低于已用量、已过期的日期都会导致阻断，限速也会影响现有连接。不要在没有备用管理通道时对 SSH 端口设置限制。从 1.9 起，文字追加 `CONFIRM` 只会打开确认页。修改后可用 `/port` 核对配置及统计；若报告失败，应检查服务器实际的 `nftables`、`tc` 和 cron 状态，避免盲目重复重置。
 
 - 机器人通过 HTTPS `getUpdates` 长轮询接收命令，不需要公网入站端口。只使用官方或完全可信的 API Host（反代能读取 Token 和伪造命令）。一个 Token 不能同时配置 Telegram Webhook 或被其他程序、其他服务器轮询。这里的限制与本项目的企业微信等推送模块无关。
 - cron 每分钟启动一次 `--telegram-poll`，每轮长轮询约 54 秒，文件锁防止重叠。开启时跳过积压消息；忽略群组、转发、编辑和超过 3 分钟的消息，服务器需校准时间。游标在执行前写入，断网或中断后若没收到回复，先查询是否已生效。

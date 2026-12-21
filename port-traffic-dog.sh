@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 
-readonly SCRIPT_VERSION="1.8.0"
+readonly SCRIPT_VERSION="1.9.0"
 readonly SCRIPT_NAME="端口流量狗"
 readonly SCRIPT_PATH="$(realpath "$0")"
 readonly TELEGRAM_CONTROL="$(dirname "$SCRIPT_PATH")/notifications/telegram-control.sh"
@@ -3176,7 +3176,7 @@ export_config() {
 
     # 设备私钥和登记仅属于本机，配置迁移不得携带。
     mkdir -m 700 "$package_dir"
-    find "$CONFIG_DIR" -mindepth 1 -maxdepth 1 ! -name 'devices.d' ! -name 'devices.json' \
+    find "$CONFIG_DIR" -mindepth 1 -maxdepth 1 ! -name 'devices.d' ! -name 'devices.json' ! -name '.*' \
         -exec cp -a -t "$package_dir" -- {} +
 
     cat > "$package_dir/package_info.txt" << EOF
@@ -3322,9 +3322,9 @@ import_config() {
     echo "正在导入新配置..."
     # 保留本机登记和密钥，忽略外部包内的同名路径。
     mkdir -p "$CONFIG_DIR"
-    find "$CONFIG_DIR" -mindepth 1 -maxdepth 1 ! -name 'devices.d' ! -name 'devices.json' \
+    find "$CONFIG_DIR" -mindepth 1 -maxdepth 1 ! -name 'devices.d' ! -name 'devices.json' ! -name '.*' \
         -exec rm -rf -- {} +
-    find "$extracted_config" -mindepth 1 -maxdepth 1 ! -name 'devices.d' ! -name 'devices.json' \
+    find "$extracted_config" -mindepth 1 -maxdepth 1 ! -name 'devices.d' ! -name 'devices.json' ! -name '.*' \
         -exec cp -a -t "$CONFIG_DIR" -- {} +
     chmod 700 "$CONFIG_DIR"
     # 不从备份继承远程管理授权。
@@ -3788,11 +3788,90 @@ initialize_installation() {
     python3 -I -B "$helper" install-cron
 }
 
+# 独立于可导入的配置。锁定不依赖 Telegram 在线，也不停止已有转发和统计。
+dog_security() (
+    local marker="$CONFIG_DIR/.remote-locked" since code token result
+    [[ $# -le 1 && -d $CONFIG_DIR ]] || { echo '请先安装，运行 dog security 查看用法。' >&2; return 1; }
+    if [[ ${1:-} == lock || ${1:-} == unlock ]]; then
+        exec 17>"$CONFIG_DIR/.security.lock"
+        flock -w 5 17 || { echo '其他安全操作进行中，请稍后重试。' >&2; return 1; }
+    fi
+    case ${1:-status} in
+        lock)
+            [[ -d $marker ]] || mkdir -m 700 "$marker" || return 1
+            echo '已锁定本机 Telegram 收发和流量狗设备代理。已开始的任务可能继续执行。'
+            log_notification '本机已锁定远程管理' ;;
+        unlock)
+            [[ -d $marker && ! -L $marker ]] || { echo '未锁定或锁目录异常。'; return 1; }
+            # 等待旧轮询退出，丢弃锁定期间的输入、旧确认和未完成的会话。
+            exec 18>"$CONFIG_DIR/.telegram.lock"
+            flock -w 60 18 || { echo '轮询尚未退出，仍保持锁定，请稍后重试。'; return 1; }
+            since=$(date +%s) || return 1
+            update_config --argjson since "$((since+1))" '
+                if .notifications.telegram.control.enabled == true then
+                    .notifications.telegram.control |= (
+                        .since=$since | del(.panel) | del(.viewers[]?.panel))
+                else . end' || { echo '无法刷新授权状态，仍保持锁定。'; return 1; }
+            rmdir "$marker" || return 1
+            echo '已解锁。请在下一轮轮询后发送 /menu 打开新面板。'
+            log_notification '本机已解锁远程管理' ;;
+        ids)
+            [[ ! -e $marker ]] || { echo '本机已锁定。'; return 1; }
+            if jq -e '.notifications.telegram.control.enabled == true' "$CONFIG_FILE" >/dev/null; then
+                echo '机器人管理已开启，请直接私聊发送 /id。'; return 1
+            fi
+            source "${SCRIPT_PATH%/*}/notifications/telegram-http.sh"
+            code="/dog_$(openssl rand -hex 8)" || return 1
+            echo "向自己的新机器人私聊发送 $code 获取个人 ID。查询群 ID 时，请单独运行本命令并在群内发送新的查询码。"
+            read -rs -p '再输入新机器人的 Token（仅此一次查询，使用官方 API）: ' token || return 1
+            echo
+            result=$(tg_http https://api.telegram.org "$token" getUpdates 10 -d timeout=0 -d limit=100) ||
+                { echo '查询失败，请检查网络、Token 和机器人是否被占用。'; return 1; }
+            jq -er --arg code "$code" 'select(.ok == true) | [.result[].message |
+                select(.text==$code and .from.is_bot==false and .forward_origin==null and .via_bot==null) |
+                if .chat.type=="private" and .from.id==.chat.id then "个人 ID  \(.from.id)"
+                elif .chat.type=="group" or .chat.type=="supergroup" then "群 Chat ID  \(.chat.id)"
+                else empty end] | unique | select(length==1) | .[0]' <<< "$result" ||
+                { echo '未找到唯一匹配的命令，请重新执行并发送新命令。'; return 1; } ;;
+        status)
+            if [[ -e $marker || -L $marker ]]; then echo '本机远程管理已锁定'; else echo '本机远程管理未锁定'; fi
+            jq -r '.notifications.telegram as $tg |
+                "Telegram 管理配置  " + (if $tg.control.enabled then "已开启 / 管理员 " + $tg.control.admin_id else "已关闭" end),
+                "Telegram API  " + (if ($tg.api_host // "https://api.telegram.org" | rtrimstr("/"))=="https://api.telegram.org"
+                    then "官方 HTTPS" elif ($tg.api_host | startswith("https://")) then "自定义 HTTPS，请确认运营方可信"
+                    else "非 HTTPS，已阻止" end),
+                "Telegram 群推送  " + (if $tg.status_notifications.enabled and ($tg.chat_id|tostring|startswith("-"))
+                    then "已配置，请检查群成员" else "未启用" end)' "$CONFIG_FILE"
+            if [[ -f $CONFIG_DIR/.telegram-rate.json ]]; then
+                jq -r '"累计过滤 \(.rejected) 条，限流 \(.limited) 条"' "$CONFIG_DIR/.telegram-rate.json"
+            fi
+            echo 'dog security lock | unlock | status | ids' ;;
+        *) echo '用法：dog security lock | unlock | status | ids' >&2; return 1 ;;
+    esac
+)
+
 main() {
     check_root
+    local path metadata
+    for path in "$CONFIG_DIR" "$CONFIG_FILE" "$CONFIG_DIR/devices.json" "$CONFIG_DIR/logs" "$CONFIG_DIR/devices.d"; do
+        if [[ -L $path || ( -e $path && ! -O $path ) ]]; then
+            echo "拒绝使用链接或非 root 所有的路径 $path" >&2
+            exit 1
+        fi
+    done
+    if [[ -d $CONFIG_DIR ]]; then
+        [[ $(stat -c %a "$CONFIG_DIR") == 700 ]] || chmod 700 "$CONFIG_DIR"
+        for path in "$CONFIG_FILE" "$CONFIG_DIR/devices.json"; do
+            [[ -e $path ]] || continue
+            metadata=$(stat -c '%h:%a' "$path")
+            [[ -f $path && $metadata == 1:* ]] || { echo "配置文件类型或链接数异常 $path" >&2; exit 1; }
+            [[ $metadata == 1:600 ]] || chmod 600 "$path"
+        done
+    fi
     local helper="${SCRIPT_PATH%/*}/notifications/maintenance.py"
     if [ $# -gt 0 ]; then
         case $1 in
+            security) shift; dog_security "$@"; exit $? ;;
             upgrade|--upgrade)
                 [[ $# == 1 ]] || { echo '用法：dog upgrade' >&2; exit 1; }
                 install_update_script --dog-only
@@ -3808,15 +3887,15 @@ main() {
                 collect_vps_traffic
                 exit 0
                 ;;
-            --send-email-status) exec python3 -B "$helper" status ;;
-            --mail-warning) exec python3 -B "$helper" warning ;;
-            --snapshot) exec python3 -B "$helper" snapshot ;;
+            --send-email-status) exec python3 -I -B "$helper" status ;;
+            --mail-warning) exec python3 -I -B "$helper" warning ;;
+            --snapshot) exec python3 -I -B "$helper" snapshot ;;
             --restore-monitoring)
-                python3 -B "$helper" restore
+                python3 -I -B "$helper" restore
                 exit 0
                 ;;
             --check-expiry)
-                python3 -B "$helper" restore
+                python3 -I -B "$helper" restore
                 exec 9>"$CONFIG_DIR/.restore.lock"
                 flock 9
                 check_all_expiry
@@ -3827,18 +3906,18 @@ main() {
                     echo -e "${RED}错误：--reset-port 需要指定端口号${NC}"
                     exit 1
                 fi
-                python3 -B "$helper" restore
+                python3 -I -B "$helper" restore
                 collect_vps_traffic
                 exec 9>"$CONFIG_DIR/.restore.lock"
                 flock 9
                 jq -e --arg key "$2" '.ports[$key]' "$CONFIG_FILE" >/dev/null || exit 1
                 NFT_TABLE_CACHE=''
                 if [[ ${3:-} == scheduled ]]; then
-                    python3 -B "$helper" due "$2" || { local rc=$?; [[ $rc == 1 ]] && exit 0; exit "$rc"; }
+                    python3 -I -B "$helper" due "$2" || { local rc=$?; [[ $rc == 1 ]] && exit 0; exit "$rc"; }
                 fi
                 auto_reset_port "$2"
                 exec 9>&-
-                python3 -B "$helper" snapshot
+                python3 -I -B "$helper" snapshot
                 exit 0
                 ;;
             --node-tc)
@@ -3861,7 +3940,7 @@ main() {
                 ;;
             --send-telegram-status)
                 local telegram_script="${SCRIPT_PATH%/*}/notifications/telegram.sh"
-                python3 -B "$helper" restore
+                python3 -I -B "$helper" restore
                 collect_vps_traffic
                 if [ -f "$telegram_script" ]; then
                     source "$telegram_script"
@@ -3871,7 +3950,7 @@ main() {
                 ;;
             --send-webhook-status)
                 local webhook_script="${SCRIPT_PATH%/*}/notifications/webhook.sh"
-                python3 -B "$helper" restore
+                python3 -I -B "$helper" restore
                 collect_vps_traffic
                 save_traffic_data
                 if [ -f "$webhook_script" ]; then
@@ -3881,7 +3960,7 @@ main() {
                 exit 0
                 ;;
             --send-status)
-                python3 -B "$helper" restore
+                python3 -I -B "$helper" restore
                 collect_vps_traffic
                 save_traffic_data
                 send_status_notification
@@ -3920,6 +3999,7 @@ main() {
                 echo "  --send-status             发送所有启用的状态通知"
                 echo "  --send-telegram-status    发送Telegram状态通知"
                 echo "  device list|add|check|remove|unjoin   管理 Telegram 远程设备（SSH）"
+                echo "  security [status|lock|unlock|ids] 查看防护、锁定/解锁远程管理或查询 ID"
                 echo "  --telegram-poll           轮询管理员私聊命令（cron 用）"
                 echo "  --send-webhook-status     发送Webhook状态通知"
                 echo "  --reset-port PORT         重置指定监控项流量（支持端口/端口段/端口组）"

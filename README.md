@@ -21,18 +21,20 @@
 在 **Debian 11+** 或 **Ubuntu 22.04+** 的 root 终端执行。系统需使用 systemd 并已安装 curl。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash
+curl -q -fsSL --proto =https --proto-redir =https https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash
 ```
 
 安装后运行 `dog` 打开菜单，选择 **8** 管理本机节点。**仅升级流量狗**用 `dog upgrade`，需要同时检查 233boy 用 `dog update`。
 
-从 1.7 升级时，先在主控和各目标机执行一次 `dog update --dog-only`。更早版本若没有更新命令，重新运行上方安装命令。升级到 1.8 后即可在 Telegram 里更新。
+从 1.7 升级时，先在主控和各目标机执行一次 `dog update --dog-only`。更早版本若没有更新命令，重新运行上方安装命令。1.8 及以上版本可在 Telegram 里更新。
 
 安装器按需补装 233boy 和 sing-box，默认不创建节点。[只安装流量监控或从旧版升级](docs/port-traffic-dog-README.md#upgrade)
 
 ## Telegram 多设备管理
 
-选一台服务器作为主控，**只在主控机配置机器人**。运行 `dog`，选 **7 → 1 → 1** 填写机器人信息，再选 **7 → 3 → 1** 授权管理员的个人 Telegram ID。[配置步骤](docs/port-traffic-dog-README.md#telegram通知配置)
+**只在主控机配置机器人**。新机器人可先用 `dog security ids` 查询个人 ID。运行 `dog`，选 **7 → 1 → 1** 填写机器人信息，再选 **7 → 3 → 1** 授权管理员。[配置步骤](docs/port-traffic-dog-README.md#telegram通知配置)
+
+**安全检查**　主控和各设备升级到 1.9 后，在对应服务器执行 `dog security status`。发现异常时用 `dog security lock` 暂停本机 Telegram 收发和设备代理。[防护范围与解锁](docs/port-traffic-dog-README.md#security)
 
 <a id="botfather"></a>
 
@@ -100,7 +102,7 @@ cancel - 取消当前输入
 也可在目标机的 root 终端安装。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/xwPF.sh | bash -s install
+curl -q -fsSL --proto =https --proto-redir =https https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/xwPF.sh | bash -s install
 ```
 
 运行 `pf`，选择 **2 → 2** 添加转发规则。隧道、负载均衡、链路测试和离线安装见 [Realm 指南](docs/realm.md)。

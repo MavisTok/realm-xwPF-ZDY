@@ -81,7 +81,7 @@ def begin(root, name, host, port):
         expires = int(time.time()) + TTL
         identity.rename(folder / 'identity')
         write(folder / 'pending.json', encode(dict(name=name, host=host, port=port, expires=expires)))
-    command = f'curl -fsSL {INSTALL} | bash -s -- --join {expires} {key}'
+    command = f"curl -q -fsSL --proto =https --proto-redir =https {INSTALL} | bash -s -- --join {expires} {key}"
     return token, command
 
 
@@ -105,6 +105,12 @@ def pin(root, token, receipt):
 
 def options(root, token):
     folder = directory(root, token)
+    for path in (folder.parent, folder, folder / 'identity', folder / 'known_hosts'):
+        info = path.lstat()
+        valid = stat.S_ISDIR(info.st_mode) if path in (folder.parent, folder) else (
+            stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+        require(valid and info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+                '请检查专用密钥目录和文件的类型、所有者与权限。')
     return ['-F', '/dev/null', '-i', str(folder / 'identity'), '-oIdentitiesOnly=yes',
             '-oIdentityAgent=none', '-oPreferredAuthentications=publickey',
             '-oGlobalKnownHostsFile=/dev/null', '-oCheckHostIP=no', '-oHostKeyAlgorithms=ssh-ed25519',
@@ -147,6 +153,9 @@ def authorize(op, token, key=None, expires=0):
             staged = re.fullmatch(rb'expiry-time="[0-9]{14}",' + re.escape(base.replace(
                 b'" ssh-ed25519 ', b' pending" ssh-ed25519 ')), old)
             require(identifier(stored) == token and (old == base or staged), '已有授权被修改，请人工检查。')
+            if op == 'activate' and staged:
+                deadline = old.split(b'"')[1].decode()
+                require(time.strftime('%Y%m%d%H%M%S') < deadline, '临时授权已过期，请重新接入。')
             if op == 'stage':
                 require(key == stored, '接入标识冲突。')
                 return

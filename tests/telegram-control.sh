@@ -58,7 +58,7 @@ tg_api() {
 assert_config() { jq -e "$1" "$CONFIG_FILE" >/dev/null || { echo "配置不符: $1"; exit 1; }; }
 expect() {
     local actual
-    actual=$(tg_command "$1") || { echo "命令执行错误：$1"; exit 1; }
+    actual=$(tg_command "$1" "${3:-}") || { echo "命令执行错误：$1"; exit 1; }
     [[ $actual == *"$2"* ]] || { echo "命令 $1 应包含 $2，实际：$actual"; exit 1; }
 }
 printf '%s\n' '5 0 1 * * port-traffic-dog.sh --reset-port 8080' > "$sandbox/cron"
@@ -74,9 +74,9 @@ expect '/list' '网站'
 expect '/status' '整机流量'
 expect '/port 00' '整机流量'
 expect '/add 70-90' '操作失败' 2>/dev/null
-expect '/delete 443,80' 'CONFIRM'
+expect '/delete 443,80 CONFIRM' '按钮确认'
 assert_config '.ports["80,443"].remark == "网站"'
-expect '/delete 443,80 CONFIRM' '已删除'
+expect '/delete 443,80' '已删除' button
 expect '/add 80' '已完成'
 expect '/remark 80 "测试" <A&B> $(false)' '测试'
 assert_config '.ports["80"].remark == "\"测试\" <A&B> $(false)"'
@@ -89,12 +89,12 @@ expect '/rate 80 30Mbps' '操作失败'
 assert_config '.ports["80"].bandwidth_limit.rate == "20Mbps"'
 expect '/expiry 80 invalid' '有效日期'
 expect '/expiry 80 0' '已完成'
-expect '/reset 80' 'CONFIRM'
+expect '/reset 80 CONFIRM' '按钮确认'
 [[ ! -f $sandbox/resets ]]
-expect '/reset 80 CONFIRM' '已完成'
+expect '/reset 80' '已完成' button
 grep -q 'reset quota inet monitor port_80_quota' "$sandbox/resets"
 touch "$sandbox/fail"
-expect '/reset 80 CONFIRM' '操作失败'
+expect '/reset 80' '操作失败' button
 rm "$sandbox/fail"
 tg_configure_control <<< $'1\n123456\ny' >/dev/null
 assert_config '.notifications.telegram.control.offset == 20'
@@ -130,6 +130,20 @@ click() {
     [[ $data =~ ^dog:[0-9]+:[0-9]+$ && ${#data} -le 64 ]]
     click_data "$data"
 }
+message '/delete 80 CONFIRM'
+assert_config '.ports["80"] != null'
+blocked=$(button 确认执行)
+dog_security lock >/dev/null
+if tg_configure_control <<< $'1\n123456\ny' >/dev/null; then exit 1; fi
+assert_config '.notifications.telegram.control.enabled'
+click_data "$blocked"
+message '/remark 80 不应生效'
+assert_config '.ports["80"].remark != "不应生效"'
+dog_security unlock >/dev/null
+tg_since=$(jq -r '.notifications.telegram.control.since' "$CONFIG_FILE")
+sleep 1
+click_data "$blocked"
+assert_config '.ports["80"] != null and .notifications.telegram.control.panel == null'
 message /start
 click '端口列表'
 click '80  '
@@ -454,8 +468,10 @@ source notifications/telegram.sh
     sleep() { :; }
     curl() {
         local config
-        read -r config
-        [[ $config == 'url = "https://api.telegram.org/bot456:secret/sendMessage"' ]] || return 1
+        config=$(cat)
+        [[ $* != *secret* && $* == *"--proto =https --tlsv1.2"* && $* != *"测试"* ]] || return 1
+        [[ $config == 'url = "https://api.telegram.org/bot456:secret/sendMessage"'* &&
+           $config == *'protect_content=true'* && $config == *'link_preview_options='* ]] || return 1
         echo '{"ok":true}'
     }
     telegram_configure_bot <<< $'456:secret\n-30\n测试\n\n4'

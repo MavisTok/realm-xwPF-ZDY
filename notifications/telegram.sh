@@ -1,9 +1,10 @@
 #!/bin/bash
+# shellcheck source=notifications/telegram-http.sh
+source "$(dirname "${BASH_SOURCE[0]}")/telegram-http.sh"
 
 # 网络参数：防止重复source时的readonly冲突
 if [[ -z "${TELEGRAM_MAX_RETRIES:-}" ]]; then
     readonly TELEGRAM_MAX_RETRIES=2
-    readonly TELEGRAM_CONNECT_TIMEOUT=5
     readonly TELEGRAM_MAX_TIMEOUT=15
 fi
 
@@ -14,13 +15,14 @@ telegram_is_enabled() {
 
 send_telegram_message() {
     local message="$1"
+    [[ ! -e $CONFIG_DIR/.remote-locked ]] || return 1
 
-    local bot_token=$(jq -r '.notifications.telegram.bot_token // ""' "$CONFIG_FILE" 2>/dev/null || echo "")
-    local chat_id=$(jq -r '.notifications.telegram.chat_id // ""' "$CONFIG_FILE" 2>/dev/null || echo "")
-    local api_host=$(jq -r '.notifications.telegram.api_host // "https://api.telegram.org"' "$CONFIG_FILE" 2>/dev/null || echo "https://api.telegram.org")
+    local bot_token chat_id api_host
+    IFS=$'\t' read -r bot_token chat_id api_host < <(jq -er '.notifications.telegram |
+        [.bot_token, .chat_id, (.api_host // "https://api.telegram.org")] | @tsv' "$CONFIG_FILE") || return 1
 
-    if ! [[ $bot_token =~ ^[0-9]+:[A-Za-z0-9_-]+$ && $api_host =~ ^https?://[a-zA-Z0-9._:/-]+$ && $chat_id =~ ^-?[0-9]+$ ]]; then
-        log_notification "Telegram配置不完整"
+    if ! [[ $bot_token =~ ^[0-9]+:[A-Za-z0-9_-]+$ && $chat_id =~ ^-?[0-9]+$ ]] || ! tg_https_host "$api_host"; then
+        log_notification "Telegram 配置无效，请使用可信的 HTTPS API Host"
         return 1
     fi
 
@@ -37,14 +39,10 @@ send_telegram_message() {
 
     # 重试机制；text 用 --data-urlencode 整体编码，备注里的 & + % 换行等才不会被表单解析破坏
     while [ $retry_count -le $TELEGRAM_MAX_RETRIES ]; do
-        local response=$(curl -q -s --connect-timeout $TELEGRAM_CONNECT_TIMEOUT --max-time $TELEGRAM_MAX_TIMEOUT -X POST \
-            --config - \
-            --data-urlencode "chat_id=${chat_id}" \
-            --data-urlencode "text=${message}" \
-            -d "parse_mode=HTML" \
-            2>/dev/null <<< "url = \"${api_host}/bot${bot_token}/sendMessage\"")
-
-        if echo "$response" | grep -q '"ok":true'; then
+        local response
+        if response=$(tg_http "$api_host" "$bot_token" sendMessage "$TELEGRAM_MAX_TIMEOUT" \
+            -d "chat_id=$chat_id" --data-urlencode "text=$message" -d parse_mode=HTML) &&
+            jq -e '.ok == true' >/dev/null 2>&1 <<< "$response"; then
             if [ $retry_count -gt 0 ]; then
                 log_notification "Telegram消息发送成功 (重试第${retry_count}次后成功)"
             else
@@ -160,9 +158,10 @@ telegram_configure_bot() {
     echo "2. 获取 Bot Token (格式: 123456789:ABCdefGHIjklMNOpqrsTUVwxyz)"
     echo "3. 获取 Chat ID (个人聊天或群组ID)"
     echo "4. 设置服务器名称用于标识"
-    echo "5. (可选) 自定义 Telegram API Host，中转机连不上 api.telegram.org 时用"
+    echo "5. 默认使用官方 HTTPS 服务。自定义反代可读取 Token 和消息，仅使用自己信任的服务。"
     echo
 
+    local bot_token chat_id api_host server_name
     local current_token=$(jq -r '.notifications.telegram.bot_token' "$CONFIG_FILE")
     local current_chat_id=$(jq -r '.notifications.telegram.chat_id' "$CONFIG_FILE")
     local current_server_name=$(jq -r '.notifications.telegram.server_name' "$CONFIG_FILE")
@@ -225,9 +224,8 @@ telegram_configure_bot() {
     if [ -z "$api_host" ]; then
         api_host="https://api.telegram.org"
     fi
-    # 校验：必须 http(s) 开头且无空白，避免拼接出非法请求 URL
-    if ! [[ "$api_host" =~ ^https?://[a-zA-Z0-9._:/-]+$ ]]; then
-        echo -e "${RED}API Host格式错误，必须以 http:// 或 https:// 开头${NC}"
+    if ! tg_https_host "$api_host"; then
+        echo -e "${RED}API Host 必须使用可信 HTTPS 地址${NC}"
         sleep 2
         telegram_configure_bot
         return

@@ -54,6 +54,8 @@ class Pairing(unittest.TestCase):
                 d.agent(['revoke', ['0'*16], 'preview', 'm'], self.token)
             with self.assertRaises(Refused):
                 d.agent(['nodes', [], 'preview', 'm'], self.token, True)
+            with patch.object(p.time, 'strftime', return_value='99991231235959'), self.assertRaises(Refused):
+                d.agent(['activate', [self.token], 'preview', 'm'], self.token, True)
             d.agent(['activate', [self.token], 'preview', 'm'], self.token, True)
             self.assertEqual(self.auth.read_bytes(), self.before + p.line(self.key))
             d.agent(['revoke', [self.token], 'preview', 'm'], self.token)
@@ -74,7 +76,7 @@ class Pairing(unittest.TestCase):
                 d.render('pair', self.token, self.receipt)
         self.assertEqual(d.registry()['hk']['key_id'], self.token)
         self.assertIn(self.host_key, (self.folder/'known_hosts').read_text())
-        with patch.object(d.subprocess, 'run', return_value=type('Fake', (), {'stdout': b'{"result":{}}'})) as run:
+        with patch.object(d, 'ssh_request', return_value=b'{"result":{}}') as run:
             d.call(d.registry()['hk'], 'info')
             args = run.call_args.args[0]
             self.assertIn('-oStrictHostKeyChecking=yes', args)
@@ -82,6 +84,11 @@ class Pairing(unittest.TestCase):
             self.assertIn('-oIdentityAgent=none', args)
             self.assertIn('-oUserKnownHostsFile=' + str(self.folder/'known_hosts'), args)
             self.assertIn('-oHostKeyAlias=dog-' + self.token, args)
+        keyfile = self.folder/'identity'
+        keyfile.chmod(0o644)
+        with self.assertRaises(Refused):
+            p.options(self.root, self.token)
+        keyfile.chmod(0o600)
         with patch.object(p.time, 'time', return_value=time.time()+600):
             p.cleanup(self.root, d.registry())
             self.assertTrue(self.folder.is_dir())
