@@ -11,7 +11,8 @@ import subprocess
 import time
 import tempfile
 
-from singbox_node import Refused, encode, require, write
+import upgrade
+from singbox_node import encode, require, write
 
 SSH = Path('/root/.ssh')
 HOST_KEY = Path('/etc/ssh/ssh_host_ed25519_key.pub')
@@ -66,8 +67,34 @@ def cleanup(root, devices):
             remove(root, folder.name)
 
 
+# Only positional arguments vary. Verify the archive before running any downloaded
+# code. The final pin step also supports published installers predating auto-pin.
+BOOTSTRAP = (
+    "bash -ec 'umask 077; export PATH=/usr/sbin:/usr/bin:/sbin:/bin; "
+    '(( EUID == 0 )) || { echo "请用 root 执行" >&2; exit 1; }; '
+    '(( 10#$3 > $(date +%s) )) || { echo "接入命令已过期" >&2; exit 1; }; '
+    "if ! command -v curl >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then "
+    "apt-get update -qq; apt-get install -y ca-certificates curl; fi; "
+    'd=$(mktemp -d /tmp/dog.XXXXXXXX); trap "rm -rf -- $d" EXIT; cd "$d"; '
+    "curl -q -fsSL --proto =https --proto-redir =https --tlsv1.2 --retry 2 "
+    "--connect-timeout 12 --max-time 120 -o dog.tgz "
+    '"https://github.com/MavisTok/realm-xwPF-ZDY/releases/download/$1/port-traffic-dog.tar.gz"; '
+    'echo "$2  dog.tgz" | sha256sum -c -; '
+    "tar -xzf dog.tgz --no-same-owner --no-same-permissions; "
+    '[[ -f install.sh && ! -L install.sh ]]; echo "$1 $2" > release.pin; '
+    'bash ./install.sh --local --join "$3" "$4"; '
+    "cd /etc/port-traffic-dog; if [[ ! -e release.pin && ! -L release.pin ]]; then "
+    'p=$(mktemp .pin.XXXXXXXX); install -m 600 -o root -g root "$d/release.pin" "$p"; '
+    'mv -nT "$p" release.pin; rm -f "$p"; fi\' dog'
+)
+
+
 def begin(root, name, host, port):
-    parent = root / 'devices.d'
+    # Prefer the running release, not an independently scheduled future upgrade.
+    configured = root / "release.pin"
+    source = PIN if os.path.lexists(PIN) else configured
+    release = upgrade.read_pin(source) if os.path.lexists(source) else None
+    parent = root / "devices.d"
     private_dir(parent)
     # Generate a fresh key even when a device name is reused.
     with tempfile.TemporaryDirectory(dir=parent) as tmp:
@@ -81,12 +108,9 @@ def begin(root, name, host, port):
         expires = int(time.time()) + TTL
         identity.rename(folder / 'identity')
         write(folder / 'pending.json', encode(dict(name=name, host=host, port=port, expires=expires)))
-    # A local installation never needs an unauthenticated bootstrap.
-    command = f'/usr/local/bin/dog device join {expires} {key}'
-    if PIN.is_file():
-        pin = PIN.read_text().strip()
-        require(re.fullmatch(r'v[0-9]+[.][0-9]+[.][0-9]+ [0-9a-f]{64}', pin), '发布目标无效。')
-        command = f'bash ./install.sh --release {pin} --join {expires} {key}'
+    command = f"/usr/local/bin/dog device join {expires} {key}"
+    if release:
+        command = f"{BOOTSTRAP} {release} {expires} {key}"
     return token, command
 
 

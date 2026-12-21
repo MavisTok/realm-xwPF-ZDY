@@ -60,6 +60,17 @@ download() {
     bash "$work/install.sh" --local "$@"
 }
 
+# Seed upgrades from a verified install, never replace an administrator's pin.
+seed_release_pin() {
+    local source=$1 tmp
+    [[ -f $source && ! -L $source ]] || return 0
+    [[ ! -e $config/release.pin && ! -L $config/release.pin ]] || return 0
+    tmp=$(mktemp "$config/.pin.XXXXXXXX")
+    install -m 600 -o root -g root "$source" "$tmp"
+    mv -nT "$tmp" "$config/release.pin"
+    rm -f -- "$tmp"
+}
+
 deploy() {
     local src file backup old='' command_path
     src=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
@@ -84,7 +95,11 @@ deploy() {
     stage=$(mktemp -d "$base/releases/dog.XXXXXXXX")
     mkdir "$stage/notifications" "$stage/lib"
     if [[ -f $src/release.pin && ! -L $src/release.pin ]]; then
-        install -m 600 "$src/release.pin" "$stage/release.pin"
+        local release_tag release_digest
+        read -r release_tag release_digest <"$src/release.pin" || die '无法读取安装包发布目标'
+        [[ $release_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $release_digest =~ ^[0-9a-f]{64}$ ]] &&
+            printf '%s %s\n' "$release_tag" "$release_digest" | cmp -s - "$src/release.pin" || die '安装包发布目标无效'
+        install -m 600 -o root -g root "$src/release.pin" "$stage/release.pin"
     fi
     for file in install.sh port-traffic-dog.sh xwPF.sh xwFailover.sh xw_realm_OCR.sh speedtest.sh lib/{core,realm,rules,server,ui}.sh lib/safe_config.py notifications/{install-singbox,telegram,telegram-http,telegram-control,telegram-menu,telegram-node,telegram-users,webhook}.sh notifications/{outbound,maintenance,singbox_node,device,realm_control,pairing,upgrade,telegram_guard}.py; do
         [[ -s $src/$file && ! -L $src/$file ]] || die "缺少模块 $file"
@@ -114,6 +129,7 @@ deploy() {
     ln -s "$base/current/port-traffic-dog.sh" "$command_path/dog"
     mv -Tf "$command_path/dog" "$entry"
     rmdir "$command_path"
+    seed_release_pin "$base/current/release.pin"
     echo "端口流量狗已就绪。运行 dog 打开菜单，运行 dog update 更新。备份位于 $backup"
     if [[ ${1:-} != --dog-only ]]; then
         bash "$base/current/notifications/install-singbox.sh" || {

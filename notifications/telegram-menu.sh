@@ -5,13 +5,15 @@
 # rows 的每个按钮为 [标题, 操作]，操作仅由下列菜单构造，不执行来自 Telegram 的代码。
 tg_panel() {
     local text=$1 rows=$2 pending=${3:-} target=${4:-} keyboard result mid
-    local method=sendMessage args=()
+    local method=sendMessage args=() panel_flags=()
     keyboard=$(jq -ce --arg rev "$tg_rev" '
         [ .[][][1] ] as $actions | {inline_keyboard: map(map(.[1] as $action |
             if .[2] then {text:.[0], copy_text:{text:.[2]}}
             else {text:.[0], callback_data:("dog:" + $rev + ":" + ($actions | index($action) | tostring))} end
-        ))}' <<< "$rows") || return 1
-    if [[ -n $tg_mid ]]; then
+        ))}' <<<"$rows") || return 1
+    if [[ ${5:-} == true && $pending == receipt && $tg_actor == "$tg_admin" ]]; then
+        panel_flags=(--join-block)
+    elif [[ -n $tg_mid && ${tg_join_block:-false} != true ]]; then
         method=editMessageText
         args=(-d "message_id=$tg_mid")
     fi
@@ -21,7 +23,7 @@ tg_panel() {
             .notifications.telegram.control | .enabled and .since==$since and .viewers[$actor].ports==$allowed' \
             "$CONFIG_FILE" >/dev/null || return 0
     fi
-    result=$(tg_api "$method" -d "chat_id=$tg_actor" "${args[@]}" --data-urlencode "text=$text" \
+    result=$(tg_api "$method" "${panel_flags[@]}" -d "chat_id=$tg_actor" "${args[@]}" --data-urlencode "text=$text" \
         --data-urlencode "reply_markup=$keyboard") || return 1
     mid=$(jq -er 'select(.ok == true) | .result.message_id | select(type=="number")' <<< "$result") || return 1
     update_config --arg admin "$tg_admin" --arg actor "$tg_actor" --argjson since "$tg_since" --arg rev "$tg_rev" --arg mid "$mid" \
@@ -177,14 +179,17 @@ tg_device_driver() {
 }
 
 tg_device_panel() {
-    local data text rows pending target
+    local data text rows pending target command_block
     [[ $tg_actor == "$tg_admin" ]] || return 1
-    data=$(tg_device_driver "$@") || { tg_reply '设备模块异常，请检查安装。'; return; }
-    text=$(jq -er '.text' <<< "$data") || return 1
-    rows=$(jq -ce '.rows' <<< "$data") || return 1
-    pending=$(jq -r '.pending' <<< "$data") || return 1
-    target=$(jq -r '.target' <<< "$data") || return 1
-    tg_panel "$text" "$rows" "$pending" "$target"
+    data=$(tg_device_driver "$@") || {
+        tg_reply '设备模块异常，请检查安装。'; return
+    }
+    text=$(jq -er '.text' <<<"$data") || return 1
+    rows=$(jq -ce '.rows' <<<"$data") || return 1
+    pending=$(jq -r '.pending' <<<"$data") || return 1
+    target=$(jq -r '.target' <<<"$data") || return 1
+    command_block=$(jq -r '.command_block == true' <<<"$data") || return 1
+    tg_panel "$text" "$rows" "$pending" "$target" "$command_block"
 }
 
 # 文字命令、快捷值和自由输入都经过原有的端口校验、加锁和执行路径。
@@ -292,7 +297,7 @@ tg_route() {
 }
 
 tg_dispatch() {
-    local update=$1 tg_rev=$2 tg_mid='' text query data rev slot action op target reply_to tg_actor
+    local update=$1 tg_rev=$2 tg_mid='' text query data rev slot action op target reply_to tg_actor tg_join_block=false
     [[ ! -e $CONFIG_DIR/.remote-locked ]] || return 0
     tg_actor=$(jq -er '(.callback_query.from.id // .message.from.id) | select(type=="number") | tostring' <<< "$update") || return 0
     [[ $tg_actor =~ ^[1-9][0-9]{0,15}$ ]] || return 0
@@ -315,12 +320,14 @@ tg_dispatch() {
             (if $actor==$admin then $c.panel else $c.viewers[$actor].panel end) as $p |
             select($p.rev==$rev and $p.mid==$mid and $p.expires>=now) |
             select(if $actor==$admin then $p.snapshot==.ports[$p.target] else ($c.viewers[$actor].ports|length)>0 end) |
-            $p.actions[$slot] // empty' "$CONFIG_FILE") || {
+            ($p.actions[$slot] // empty) as $action | [($p.pending == "receipt"), $action] | @tsv' "$CONFIG_FILE") || {
             tg_api answerCallbackQuery -d "callback_query_id=$query" --data-urlencode 'text=面板已失效，请发送 /menu 重新打开。' >/dev/null || true
             return 0
         }
         tg_api answerCallbackQuery -d "callback_query_id=$query" >/dev/null || true
         [[ ! -e $CONFIG_DIR/.remote-locked ]] || return 0
+        # Never edit sensitive data into the unprotected, copyable installer message.
+        IFS=$'\t' read -r tg_join_block action <<<"$action"
         # 写操作只从已经绑定用户、消息和版本的服务端按钮进入，绝不解析聊天中的确认串。
         if [[ $action == 'nodeask '* || $action == 'nodeapply '* ]]; then
             tg_node_callback "$action" "$rev"; return

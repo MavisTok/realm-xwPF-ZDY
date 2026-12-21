@@ -1,6 +1,7 @@
 """Root-only dog device registry, fixed SSH agent protocol and admin panels."""
 import fcntl
 import hashlib
+import html
 import ipaddress
 import json
 import os
@@ -261,13 +262,33 @@ def enroll(command, values):
                         all(re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?', part)
                             for part in host.split('.')), '请输入 IP、域名，不要填写账号和密码。')
             token, script = pairing.begin(DOG, name, host, port)
-            return panel(f'➕ {name} · {host} · SSH {port or "默认端口"}\n'
-                         '请在目标机 root 终端执行。使用 bash 命令时先备好校验过的 install.sh，使用 dog 命令时先安装流量狗。\n\n'
-                         + script + '\n\n5 分钟内将终端输出的 DOG1. 整行发回这里，即确认添加。只复制自己目标机的配对码。\n'
-                         '推荐 DOG1 专用受限密钥。已有 SSH 授权没有强制命令隔离，可能授予完整 root 权限。',
-                         [[['📋 复制接入命令', None, script]],
-                          [['已有 SSH 授权，直接添加', 'fleet existing ' + token]],
-                          [['取消接入', 'fleet abandon ' + token]]], 'receipt', token)
+            # Telegram copy_text accepts at most 256 characters. Use a copyable
+            # preformatted block for the longer, verified online installer.
+            online = script.startswith("bash ")
+            hint = (
+                "复制下方整段命令，在目标机 root 终端执行。将自动下载、校验并安装流量狗，缺少升级目标时自动设置。"
+                if online
+                else "主控没有可信发布目标。请先在目标机安装流量狗，再复制接入命令到 root 终端执行。"
+            )
+            rows = [] if online else [[["📋 复制接入命令", None, script]]]
+            result = panel(
+                f"➕ {name} · {host} · SSH {port or '默认端口'}\n{hint}\n\n"
+                + (
+                    f"<pre>{html.escape(script, quote=False)}</pre>"
+                    if online
+                    else script
+                )
+                + "\n\n5 分钟内将终端输出的 DOG1. 整行发回这里，即确认添加。只复制自己目标机的配对码。\n"
+                "推荐 DOG1 专用受限密钥。已有 SSH 授权没有强制命令隔离，可能授予完整 root 权限。",
+                rows
+                + [
+                    [["已有 SSH 授权，直接添加", "fleet existing " + token]],
+                    [["取消接入", "fleet abandon " + token]],
+                ],
+                "receipt",
+                token,
+            )
+            return {**result, "command_block": online}
         token = values[0]
         context = pairing.pending(DOG, token)
         name = context['name']

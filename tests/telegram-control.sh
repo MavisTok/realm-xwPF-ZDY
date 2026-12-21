@@ -305,6 +305,7 @@ import sys
 sys.path.insert(0, 'notifications')
 import device
 device.DOG = Path(sys.argv[1])
+device.pairing.PIN = device.DOG / 'installed.pin'
 def fake(device_info, op, args=None, expected='preview'):
     if op == 'info':
         assert device_info['host'] == 'peer.example.org'
@@ -355,8 +356,15 @@ jq -e '.sg.port == "2222" and .sg.host=="peer.example.org" and .sg.key_id' "$san
 message '/adddevice tw peer.example.org'
 click '直接添加'
 jq -e '.tw.host=="peer.example.org" and .tw.key_id==null' "$sandbox/devices.json" >/dev/null
+printf 'v1.9.1 %064d\n' 1 >"$sandbox/installed.pin"
+chmod 600 "$sandbox/installed.pin"
 message '/adddevice jp peer.example.org'
+grep -q '^sendMessage --join-block ' "$sandbox/replies"
+grep -q '<pre>bash -ec .*sha256sum -c -.*</pre>' "$sandbox/replies"
+jq -e '[.inline_keyboard[][] | .copy_text? // empty] == []' "$sandbox/keyboard" >/dev/null
 click '取消接入'
+grep -q '^sendMessage -d .*已取消接入' "$sandbox/replies"
+rm "$sandbox/installed.pin"
 jq -e '.jp==null' "$sandbox/devices.json" >/dev/null
 jq 'del(.tw,.sg)' "$sandbox/devices.json" > "$sandbox/old"
 mv "$sandbox/old" "$sandbox/devices.json"
@@ -480,6 +488,15 @@ assert_config '.notifications.telegram.control == null and .notifications.telegr
 if grep -q -- '--telegram-poll' "$sandbox/cron"; then exit 1; fi
 source notifications/telegram.sh
 dog_destination() { echo '::192.0.2.1:443'; }
+(
+    curl() {
+        local config
+        config=$(cat)
+        [[ $config == *'parse_mode=HTML'* && $config != *'protect_content=true'* && $config != *'--join-block'* ]] || return 1
+        echo '{"ok":true}'
+    }
+    tg_http https://api.telegram.org 456:secret sendMessage 4 --join-block -d chat_id=1 --data-urlencode 'text=<pre>test</pre>'
+) >/dev/null
 (
     sleep() { :; }
     curl() {

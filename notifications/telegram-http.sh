@@ -20,10 +20,19 @@ tg_http() {
     connect=$(dog_destination telegram "$host") || return 1
     [[ $token =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || return 1
     case $method in
-        sendMessage) set -- "$@" -d protect_content=true -d 'link_preview_options={"is_disabled":true}' ;;
-        editMessageText) set -- "$@" -d 'link_preview_options={"is_disabled":true}' ;;
-        getUpdates|answerCallbackQuery) ;;
-        *) return 1 ;;
+    sendMessage)
+        # Internal marker, never sent to Telegram. All other messages stay protected.
+        if [[ ${1:-} == --join-block ]]; then
+            shift
+            set -- "$@" -d parse_mode=HTML
+        else
+            set -- "$@" -d protect_content=true
+        fi
+        set -- "$@" -d 'link_preview_options={"is_disabled":true}'
+        ;;
+    editMessageText) set -- "$@" -d 'link_preview_options={"is_disabled":true}' ;;
+    getUpdates | answerCallbackQuery) ;;
+    *) return 1 ;;
     esac
     # curl 从标准输入读 URL 和表单，避免 Token、消息和按钮内容进入进程参数。
     config="url = \"${host%/}/bot$token/$method\""

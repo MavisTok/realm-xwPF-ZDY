@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 
-readonly SCRIPT_VERSION="1.9.1"
+readonly SCRIPT_VERSION="1.9.2"
 readonly SCRIPT_NAME="端口流量狗"
 SCRIPT_PATH="$(realpath "$0")"
 readonly SCRIPT_PATH

@@ -23,13 +23,24 @@ PIN = Path('/etc/port-traffic-dog/release.pin')
 
 
 def target():
-    require(PIN.exists(), '请先在目标机设置 /etc/port-traffic-dog/release.pin。')
-    info = PIN.lstat()
-    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_gid == os.getegid()
-            and stat.S_IMODE(info.st_mode) == 0o600,
-            '发布目标须由本机管理员设置，权限 0600。')
-    pin = PIN.read_bytes().decode('ascii').removesuffix('\n')
-    require(re.fullmatch(r'v[0-9]+[.][0-9]+[.][0-9]+ [0-9a-f]{64}', pin), '发布目标格式无效。')
+    require(PIN.exists(), "请先在目标机设置 /etc/port-traffic-dog/release.pin。")
+    return read_pin(PIN)
+
+
+def read_pin(path):
+    info = path.lstat()
+    require(
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and info.st_gid == os.getegid()
+        and stat.S_IMODE(info.st_mode) == 0o600,
+        "发布目标须由本机管理员设置，权限 0600。",
+    )
+    pin = path.read_bytes().decode("ascii").removesuffix("\n")
+    require(
+        re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+ [0-9a-f]{64}", pin),
+        "发布目标格式无效。",
+    )
     return pin
 
 
