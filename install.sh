@@ -18,7 +18,7 @@ cleanup() {
 
 install_dependencies() {
     local missing=() tool package
-    for tool in curl tar gzip sha256sum flock python3 jq nft tc ss ip bc awk unzip cron crontab wget openssl pgrep ssh ssh-keygen; do
+    for tool in curl tar gzip sha256sum flock python3 jq nft tc ss ip bc awk unzip cron crontab wget openssl pgrep ssh ssh-keygen systemd-run; do
         command -v "$tool" >/dev/null && continue
         case "$tool" in
             tc|ss|ip) package=iproute2 ;;
@@ -27,6 +27,7 @@ install_dependencies() {
             nft) package=nftables ;;
             flock) package=util-linux ;;
             pgrep) package=procps ;;
+            systemd-run) package=systemd ;;
             ssh|ssh-keygen) package=openssh-client ;;
             sha256sum) package=coreutils ;;
             *) package=$tool ;;
@@ -79,7 +80,7 @@ deploy() {
     fi
     stage=$(mktemp -d "$base/releases/dog.XXXXXXXX")
     mkdir "$stage/notifications"
-    for file in install.sh port-traffic-dog.sh notifications/{install-singbox,telegram,telegram-control,telegram-menu,telegram-node,telegram-users,webhook}.sh notifications/{maintenance,singbox_node,device,realm_control,pairing}.py; do
+    for file in install.sh port-traffic-dog.sh notifications/{install-singbox,telegram,telegram-control,telegram-menu,telegram-node,telegram-users,webhook}.sh notifications/{maintenance,singbox_node,device,realm_control,pairing,upgrade}.py; do
         [[ -s $src/$file && ! -L $src/$file ]] || die "缺少模块 $file"
         install -m 700 "$src/$file" "$stage/$file"
         case $file in

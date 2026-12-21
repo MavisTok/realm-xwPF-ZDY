@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 
-readonly SCRIPT_VERSION="1.7.0"
+readonly SCRIPT_VERSION="1.8.0"
 readonly SCRIPT_NAME="端口流量狗"
 readonly SCRIPT_PATH="$(realpath "$0")"
 readonly TELEGRAM_CONTROL="$(dirname "$SCRIPT_PATH")/notifications/telegram-control.sh"
@@ -3793,6 +3793,10 @@ main() {
     local helper="${SCRIPT_PATH%/*}/notifications/maintenance.py"
     if [ $# -gt 0 ]; then
         case $1 in
+            upgrade|--upgrade)
+                [[ $# == 1 ]] || { echo '用法：dog upgrade' >&2; exit 1; }
+                install_update_script --dog-only
+                exit 0 ;;
             --install|install|--update|update)
                 shift
                 install_update_script "$@"
@@ -3889,7 +3893,7 @@ main() {
     if [ $# -gt 0 ]; then
         case $1 in
             --check-deps)
-                for tool in nft tc ss ip jq awk cron crontab curl wget bc unzip python3 flock ssh ssh-keygen; do
+                for tool in nft tc ss ip jq awk cron crontab curl wget bc unzip python3 flock ssh ssh-keygen systemd-run; do
                     command -v "$tool" >/dev/null || { echo "缺少 $tool，请运行 dog update"; exit 1; }
                 done
                 python3 -I -c 'from zoneinfo import ZoneInfo; ZoneInfo("Asia/Shanghai")'
@@ -3910,6 +3914,7 @@ main() {
                 echo "选项:"
                 echo "  --check-deps              检查依赖工具"
                 echo "  --version                 显示版本信息"
+                echo "  upgrade                   仅升级流量狗，跳过 233boy 和 sing-box"
                 echo "  --install / --update      从 MavisTok/realm-xwPF-ZDY 安装或更新"
                 echo "  --install-233boy          检测并补装节点管理脚本"
                 echo "  --send-status             发送所有启用的状态通知"

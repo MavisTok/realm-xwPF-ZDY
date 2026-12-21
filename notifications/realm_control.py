@@ -13,7 +13,7 @@ from singbox_node import Refused, require, port_number, encode, write, restore, 
 
 ROOT = Path('/etc/realm')
 SERVICES = {'start': '启动', 'stop': '停止', 'restart': '重启'}
-RULES = {'create': '添加', 'enable': '启用', 'disable': '暂停', 'remove': '删除'}
+RULES = {'create': '添加', 'edit': '编辑', 'enable': '启用', 'disable': '暂停', 'remove': '删除'}
 
 
 def systemctl(*args):
@@ -151,6 +151,24 @@ def describe(rule):
     return f"{entry['listen']} → {entry['remote']} ({rule.get('PROTOCOL', 'both')})"
 
 
+def edit_rule(data, rule, args):
+    require(len(args) in (3, 4), '格式：监听端口 目标地址 目标端口 [tcp/udp/both]')
+    port, host, remote = args[:3]
+    port_number(port)
+    destination(host, remote)
+    proto = args[3] if len(args) == 4 else rule.get('PROTOCOL', 'both')
+    require(proto in ('tcp', 'udp', 'both'), '协议应为 tcp、udp 或 both。')
+    fields = dict(LISTEN_PORT=port, REMOTE_HOST=host, REMOTE_PORT=remote, PROTOCOL=proto)
+    require(any(rule.get(k) != v for k, v in fields.items()), '规则没有变化。')
+    for key, value in fields.items():
+        line = f'{key}="{value}"'.encode()
+        if key in rule:
+            data = re.sub(b'^' + key.encode() + rb'=.*$', line, data, flags=re.M)
+        else:
+            data = data.rstrip(b'\n') + b'\n' + line + b'\n'
+    return data
+
+
 def handle(action, args, expected):
     with (ROOT.parent / '.dog-realm.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -190,41 +208,53 @@ def handle(action, args, expected):
                                  text=describe(rule) if ok else rule['LISTEN_PORT'] + ' · 请用 pf 管理'))
             return dict(info, rules=rows, endpoints=len(endpoints))
         require(action in RULES, '不支持的规则操作。')
+        old = None
         if action == 'create':
             require(len(args) == 4, '请填写监听端口、目标地址、目标端口和协议。')
             key = str(max(map(int, rules), default=0) + 1)
             data = create_rule(key, *args)
             rule = parse(data)
             port = rule['LISTEN_PORT']
-            require(not any(r['LISTEN_PORT'] == port for r in rules.values()) and
-                    not any(e['listen'].rsplit(':', 1)[-1] == port for e in endpoints), '监听端口已配置。')
         else:
-            key, = args
+            require(args and (action == 'edit' or len(args) == 1), '请指定一个规则编号。')
+            key = args[0]
             require(key in rules and editable(rules[key], rules, endpoints), '规则已变化或需使用 pf 管理。')
-            rule = rules[key]
+            old = rules[key]
+            active = old['ENABLED'] == 'true'
+            if action == 'edit':
+                data = edit_rule(files[key], old, args[1:])
+            else:
+                require(action == 'remove' or active == (action == 'disable'), '规则状态已变化。')
+                data = None if action == 'remove' else re.sub(
+                    rb'^ENABLED=.*$', b'ENABLED="false"' if active else b'ENABLED="true"', files[key], flags=re.M)
+            rule = parse(data) if data else old
             port = rule['LISTEN_PORT']
-            active = rule['ENABLED'] == 'true'
-            require(action == 'remove' or active == (action == 'disable'), '规则状态已变化。')
-            data = None if action == 'remove' else re.sub(
-                rb'^ENABLED=.*$', b'ENABLED="false"' if active else b'ENABLED="true"', files[key], flags=re.M)
-        adding = action in ('create', 'enable')
+        was_enabled = old is not None and old['ENABLED'] == 'true'
+        adding = data is not None and rule['ENABLED'] == 'true'
+        if was_enabled:
+            endpoints.remove(endpoint(old))
+        if action in ('create', 'edit'):
+            require(not any(k != key and r['LISTEN_PORT'] == port for k, r in rules.items()) and
+                    not any(e['listen'].rsplit(':', 1)[-1] == port for e in endpoints), '监听端口已配置。')
         if adding:
-            require(not listening(port), '监听端口已被占用。')
+            if not was_enabled or old['LISTEN_PORT'] != port:
+                require(not listening(port), '监听端口已被占用。')
             endpoints.append(endpoint(rule))
             config.setdefault('network', {'no_tcp': False, 'use_udp': True})
-        elif rule['ENABLED'] == 'true':
-            endpoints.remove(endpoint(rule))
         versions = {k: hashlib.sha256(data_bytes).hexdigest() for k, data_bytes in files.items()}
         revision = hashlib.sha256(encode([info, action, args, raw.decode(), versions])).hexdigest()
         running = info['state'] in ('active', 'retrying')
-        reload_needed = running and (adding or rule['ENABLED'] == 'true')
+        reload_needed = running and (adding or was_enabled)
         # Realm 2.9 在没有端点时会正常退出，Restart=always 随后会反复拉起空服务。
         stop_empty = reload_needed and not endpoints
         if expected == 'preview':
             note = '将重启 Realm，现有转发会短暂中断。' if reload_needed else '不改变服务运行状态。'
             if stop_empty:
                 note = '最后一个端点将移除，同时停止 Realm。重新启用后请手动启动。'
-            return {'revision': revision, 'summary': f'{RULES[action]}规则 #{key} · {describe(rule)}\n{note}'}
+            detail = describe(rule)
+            if action == 'edit':
+                detail = f'原 {describe(old)}\n新 {detail}' + ('' if adding else '（保持暂停）')
+            return {'revision': revision, 'summary': f'{RULES[action]}规则 #{key} · {detail}\n{note}'}
         require(expected == revision, '配置已变化，请刷新后重新确认。')
         folder = ROOT / 'rules'
         folder.mkdir(mode=0o700, exist_ok=True)
@@ -237,6 +267,8 @@ def handle(action, args, expected):
             if reload_needed:
                 service('stop' if stop_empty else 'restart')
                 require(('"realm"' in listening(port)) == adding, '监听状态异常。')
+                if action == 'edit' and old['LISTEN_PORT'] != port:
+                    require('"realm"' not in listening(old['LISTEN_PORT']), '原端口仍在监听。')
         except Exception as error:
             try:
                 restore(path, files.get(key))

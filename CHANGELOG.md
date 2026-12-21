@@ -1,5 +1,14 @@
 # 端口流量狗更新日志
 
+## 1.8.0
+
+- 新增 `dog upgrade`。管理员可用 `/update` 升级主控机，或用 `/update hk` 升级指定设备。`/version` 显示版本与最近一次后台任务的状态。
+- 在 Telegram 中首次安装 Realm、管理服务和编辑普通转发规则。更换监听端口、目标或协议时保留备注和启停状态，应用失败时尝试恢复原配置。
+- 首页新增可直接复制到 BotFather 的命令菜单。点击添加节点、查询端口、配额等命令时会打开对应的输入面板。
+- 从旧版首次升级，请先在主控机和各被管机执行一次 `dog update --dog-only`。原有管理员会获得上述维护权限。
+
+[安装与更新](docs/port-traffic-dog-README.md#upgrade) · [Realm 命令](docs/port-traffic-dog-README.md#realm-control)
+
 ## 1.7.0
 
 - 管理员可从 Telegram「添加设备」或 `/adddevice` 发起接入。支持新服务器一条命令安装配对，也可使用已有 SSH 授权直接添加。

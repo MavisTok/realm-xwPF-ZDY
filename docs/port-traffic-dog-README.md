@@ -81,7 +81,7 @@
 curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/install.sh | bash
 ```
 
-安装后执行 `dog`。主菜单 **8** 管理节点，**7 → 3** 配置 Telegram 私聊管理。原有管理员升级后可操作已登记设备、增删节点和管理 Realm，请预先核对授权。
+安装后执行 `dog`。主菜单 **8** 管理节点，**7 → 3** 配置 Telegram 私聊管理。原有管理员升级后可操作已登记设备、升级程序、增删节点及安装和管理 Realm，请预先核对授权。
 
 - 程序从 [MavisTok/realm-xwPF-ZDY](https://github.com/MavisTok/realm-xwPF-ZDY) 的 `main` 分支整体下载。安装器会补齐依赖、启用 cron、创建整机监控项和 nftables 监控表。
 - 自动检测同机的 [233boy 管理脚本](https://github.com/233boy/sing-box/tree/6082f1bf70ed4550a5fbd5c9fe147ba5228189d5) 和 [sing-box 内核](https://github.com/SagerNet/sing-box/releases/tag/v1.14.10)。新装时下载固定版本并校验 SHA-256，注册并启动 systemd 服务，默认没有入站监听。支持 amd64、arm64。
@@ -94,13 +94,21 @@ curl -fsSL https://raw.githubusercontent.com/MavisTok/realm-xwPF-ZDY/main/instal
 
 ### 日常更新
 
-```bash
-dog update
-dog --version
-dog --check-deps
-```
+从 1.7.x 或更早版本首次升级时，主控和每台被管机都要在终端执行一次 `dog update --dog-only`。不支持 `update` 的旧版可重新运行上方安装命令。
 
-主菜单 **5** 和 `dog --update` 也可以更新。旧版尚无更新命令时使用首次安装命令。更新前建议另行备份 `/etc/port-traffic-dog/`、`/etc/sing-box/`（含隐藏目录）和 root 的 crontab。
+| 使用场景 | 命令或入口 |
+| --- | --- |
+| 仅升级流量狗及其依赖 | 终端 `dog upgrade`，等同于 `dog update --dog-only` |
+| 更新并按需补装 233boy 与 sing-box | 终端 `dog update` 或主菜单 **5** |
+| 查看本机版本、检查依赖 | `dog --version`、`dog --check-deps` |
+| 通过 Telegram 仅升级流量狗 | 管理员私聊 `/update` 或 `/update hk`，也可以点设备详情的「程序升级」 |
+| 查询版本和最近一次 TG 后台任务 | `/version` 或 `/version hk`，也可以点「查看进度」 |
+
+`/upgrade` 是 `/update` 的别名。请将 `hk` 替换为登记的设备名。确认后，目标机通过 systemd 在后台从本仓库的 `main` 分支更新，期间机器人仍可接收消息。提交任务后请刷新进度，看到「已完成」才表示成功。相同版本号也会重新拉取。主控机的轮询进程最迟在下一轮切换到新程序。
+
+同一台机器一次只能执行一个 TG 安装或升级任务。任务失败或中断时请在目标机运行 `journalctl -u port-traffic-dog-maintenance.service -n 80` 检查日志，再用 `dog --version` 和 `dog --check-deps` 确认实际状态。
+
+更新前建议另行备份 `/etc/port-traffic-dog/`、`/etc/sing-box/`（含隐藏目录）和 root 的 crontab。
 
 程序按版本目录放在 `/opt/port-traffic-dog/releases/`。通过检查后切换 `current` 链接，快捷命令 `/usr/local/bin/dog` 指向活动版本。旧版本保留，安装前的配置、快捷命令和计划任务备份位于 `/opt/port-traffic-dog/backups/`。备份可能包含凭据，仅限 root 读取。
 
@@ -267,9 +275,22 @@ bash install.sh --local
 <a id="realm-control"></a>
 #### 在 Telegram 管理 Realm
 
-在需要中转的设备上[安装本仓库的 xwPF](../README.md#realm)，使用标准 systemd 服务 `realm.service`。主控机可直接发送 `/realm`，远端使用 `/realm hk`。面板显示当前服务状态、开机设置、规则和端点数，提供启动、停止、重启按钮。启停不会修改开机设置。
+主控机使用 `/realm`，远端使用 `/realm hk`。面板支持查看规则、安装、启动、停止和重启服务。也可以直接输入下表中的命令，**所有变更都要在私聊中确认**。下表中的 `hk` 是设备名，`1` 是面板显示的规则编号。操作主控机时去掉 `hk`。如果设备名与操作名相同，用 `/realm local start` 等形式明确指定主控机。
+
+| 远程操作 | 管理员私聊示例 |
+| --- | --- |
+| 查看状态和规则 | `/realm hk` |
+| 首次安装 xwPF 和 Realm | `/realm hk install` |
+| 新增 TCP 转发 | `/realm hk add 8443 example.org 443 tcp` |
+| 编辑规则 1 的监听端口、目标和协议 | `/realm hk edit 1 9443 example.org 443 tcp` |
+| 暂停、启用规则 1 | `/realm hk pause 1`、`/realm hk resume 1` |
+| 删除规则 1 | `/realm hk delete 1` |
+| 启动、停止或重启服务 | `/realm hk start`、`/realm hk stop`、`/realm hk restart` |
+
+首次安装仅适用于没有现存 Realm 服务、配置或冲突文件的设备。安装从本仓库拉取 xwPF，再由 xwPF 获取 Realm 并注册 `realm.service`。用 `/version hk` 查看后台任务。空服务安装后保持停止，请先添加规则再启动。已有安装或自定义环境请通过 [pf](../README.md#realm) 管理。启停服务不会修改开机设置。
 
 - 选择「添加中转」，发送 `8443 example.org 443 tcp`，核对设备和目标后确认。本例在所有 IPv4 地址的 8443 端口接收 TCP，转发至 `example.org:443`。目标可填 IPv4 或域名，协议支持 `tcp`、`udp`、`both`，省略时使用 `both`。请自行限制来源和检查端口放行情况。
+- 点击「编辑」后，输入 `9443 example.org 443 tcp`。编辑时省略协议会保留原协议。已暂停的规则会保持暂停，备注和监听 IP 保留。
 - 对普通单目标中转，可按编号暂停、启用或删除。规则与 `/etc/realm/rules/rule-*.conf` 和 `/etc/realm/config.json` 同步。运行中的服务变更有效端点时会重启，现有连接可能中断。移除最后一个有效端点时会停止服务。服务停止时只保存配置，启用规则后按需点击「启动 Realm」。
 - TLS、WebSocket、负载均衡、故障转移、服务端、多目标及自定义规则请继续用 `pf` 管理。非标准配置或未托管端点只提供服务操作。规则变更前请备份 `/etc/realm/`，操作时避免同时在其他终端修改。服务重启或监听检查失败时程序会尝试恢复，异常时请核对 `systemctl status realm` 和配置文件。
 
@@ -336,7 +357,9 @@ bash install.sh --local
 | --- | --- |
 | `/adddevice hk 192.0.2.10 22` | 一键接入或使用已有 SSH 授权添加设备 |
 | `/devices`、`/device hk` | 设备列表或指定设备详情 |
-| `/realm`、`/realm hk` | 本机或指定设备的 Realm 服务和中转规则 |
+| `/realm`、`/realm hk` | [安装、启停和转发规则管理](#realm-control) |
+| `/update`、`/update hk` | 升级主控机或指定设备的流量狗 |
+| `/version`、`/version hk` | 查看版本和最近一次 TG 维护任务 |
 | `/users` | 查看并管理用户 |
 | `/nodes` | 节点列表、监听状态与管理按钮 |
 | `/addnode reality 10001` | 新建节点并关联监控 |

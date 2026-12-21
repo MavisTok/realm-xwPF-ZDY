@@ -51,6 +51,53 @@ class Devices(unittest.TestCase):
             svc.assert_called_once_with('stop')
         self.assertFalse(self.rule.exists())
 
+    def test_edit_preserves_metadata_and_activation(self):
+        self.apply('create', self.values)
+        self.rule.write_bytes(self.rule.read_bytes().replace(b'RULE_NOTE=""', b'RULE_NOTE="keep"'))
+        self.apply('edit', ['1','9443','new.example.org','80'])
+        self.assertIn('RULE_NOTE="keep"', self.rule.read_text())
+        ep = d.read(self.config)['endpoints'][0]
+        self.assertEqual(ep['listen'], '0.0.0.0:9443')
+        self.assertEqual(ep['remote'], 'new.example.org:80')
+        self.assertFalse(ep['network']['use_udp'])
+        self.apply('create', self.values)
+        with self.assertRaisesRegex(Refused, '已配置'):
+            self.apply('edit', ['1', *self.values])
+        self.apply('disable', ['1'])
+        before = d.read(self.config)
+        self.apply('edit', ['1','9443','example.org','8080','udp'])
+        self.assertEqual(d.read(self.config), before)
+        self.assertIn('ENABLED="false"', self.rule.read_text())
+        self.apply('enable', ['1'])
+        self.assertTrue(d.read(self.config)['endpoints'][-1]['network']['no_tcp'])
+
+    def test_edit_rollback_and_invalid_input(self):
+        self.apply('create', self.values)
+        before = self.config.read_bytes(), self.rule.read_bytes()
+        for host in ('example.org"','a$VAR','host;id'):
+            with self.assertRaises(Refused):
+                self.apply('edit', ['1','8443',host,'80'])
+        self.state['state'] = 'active'
+        with patch.object(realm, 'service') as svc:
+            with self.assertRaisesRegex(Refused, '已恢复'):
+                self.apply('edit', ['1','8443','new.example.org','80'])
+            self.assertEqual(svc.call_count, 2)
+        self.assertEqual(before, (self.config.read_bytes(), self.rule.read_bytes()))
+
+    def test_command_allowlist(self):
+        with patch.object(d, 'call') as call:
+            for bad in (['commit','stop'], ['local','start','other'], ['local','upgrade'], ['edit','1','22']):
+                with self.assertRaises(Refused):
+                    d.realm_command(bad)
+            call.assert_not_called()
+            call.return_value = dict(revision='d'*64, summary='预览')
+            for verb, op in [('pause','disable'),('resume','enable'),('delete','remove')]:
+                d.realm_command([verb, '1'])
+                call.assert_called_with(None, op, ['1'], 'preview')
+            for action in ('start', 'stop', 'restart', 'install'):
+                d.realm_command(['local', action])
+                call.assert_called_with(None, 'install-realm' if action == 'install' else action, [], 'preview')
+
     def test_rollback(self):
         self.apply('create', self.values)
         before = self.config.read_bytes(), self.rule.read_bytes()

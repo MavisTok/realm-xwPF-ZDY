@@ -42,7 +42,7 @@ tg_configure_control() {
     echo '请使用独立机器人，不能与其他 getUpdates 或 Webhook 共用；开启时会跳过积压消息。'
     read -r -p '管理员个人 Telegram 数字 ID（非群号）: ' admin
     [[ $admin =~ ^[1-9][0-9]{0,15}$ ]] || { echo '无效的个人 ID。'; return 1; }
-    read -r -p "确认授权 $admin 管理本机和已登记设备、Realm 及 sing-box 节点（含删除、重启）？[y/N] " choice
+    read -r -p "确认授权 $admin 管理本机和已登记设备、Realm 及 sing-box 节点（含安装、升级、删除、重启）？[y/N] " choice
     [[ $choice == [Yy] ]] || return 0
     # 和正在运行的轮询互斥；先撤销旧授权，等待长轮询退出。
     disable_telegram_control || return 1
@@ -71,7 +71,13 @@ tg_help() {
 /devices — 多设备管理（仅管理员）
 /adddevice hk 192.0.2.10 22 — 生成接入命令或用已有 SSH 授权添加
 /device hk — 打开已登记的设备
-/realm 或 /realm hk — 管理本机或指定设备的 Realm
+/update、/version — 升级流量狗、查看版本和进度，可加设备名，如 /update hk
+/realm — 管理本机转发，远程在 /realm 后加设备名
+/realm hk install — 在新设备安装 Realm
+/realm hk add 8443 example.org 443 tcp — 添加中转
+/realm hk edit 1 9443 example.org 443 — 编辑规则 1
+/realm hk pause 1、resume 1、delete 1 — 暂停、启用、删除
+/realm hk start、stop、restart — 启动、停止、重启
 其余文字命令均操作本机。
 /nodes — 节点管理（仅管理员）
 /addnode reality 10001 — 新建节点并关联监控

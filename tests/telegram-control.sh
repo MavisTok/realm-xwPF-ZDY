@@ -285,7 +285,18 @@ def fake(device_info, op, args=None, expected='preview'):
         return {'key_id':args[0]}
     assert device_info['host'] == 'example.org'
     if op == 'realm':
-        return {'state':'inactive', 'boot':'enabled', 'rules':[], 'endpoints':0}
+        return {'state':'inactive', 'boot':'enabled', 'rules':[dict(id='1',active=False,editable=True,text='8443')], 'endpoints':0}
+    if op == 'version':
+        return {'text':'流量狗 v1.8.0', 'running':False}
+    if op in ('upgrade','edit','stop','install-realm'):
+        if op == 'edit':
+            assert args == ['1','9443','example.org','443','tcp']
+        if expected == 'preview':
+            return dict(summary='预览', revision='c'*64)
+        assert expected == 'c'*64
+        with (device.DOG/'confirmed').open('a') as f:
+            f.write(op+'\n')
+        return dict(done='已提交')
     assert op == 'create' and args == ['8088', 'example.org', '80', 'tcp']
     if expected == 'preview':
         return dict(summary='测试中转', revision='a'*64)
@@ -322,9 +333,39 @@ jq 'del(.tw,.sg)' "$sandbox/devices.json" > "$sandbox/old"
 mv "$sandbox/old" "$sandbox/devices.json"
 message '/devices'
 assert_config '.notifications.telegram.control.panel.actions | index("fleet realm hk@abc") != null'
-message '/realm hk'
-click '添加中转'
-message '8088 example.org 80 tcp'
+message '/update hk' 987654
+message '/realm hk stop' 987654
+message '/update hk'
+old_upgrade=$(button 确认执行)
+message '/version hk'
+click_data "$old_upgrade"
+[[ ! -f $sandbox/confirmed ]]
+click '程序升级'
+confirm_upgrade=$(button 确认执行)
+click_data "$confirm_upgrade" 987654 42 987654
+[[ ! -f $sandbox/confirmed ]]
+click_data "$confirm_upgrade"
+click_data "$confirm_upgrade"
+click '查看进度'
+[[ $(grep -c '^upgrade$' "$sandbox/confirmed") == 1 ]]
+message '/realm hk install'
+click 确认执行
+message '/realm hk stop'
+click 确认执行
+message '/realm hk edit 1 9443 example.org 443 tcp'
+click 确认执行
+click 查看结果
+click '编辑 #1'
+message '9443 example.org 443 tcp'
+click 确认执行
+[[ $(cat "$sandbox/confirmed") == $'upgrade\ninstall-realm\nstop\nedit\nedit' ]]
+message '/port'
+assert_config '.notifications.telegram.control.panel.pending=="port"'
+message '/addnode'
+button 'reality' >/dev/null
+message '/quota'
+assert_config '.notifications.telegram.control.panel.actions|any(.[];startswith("ask quota "))'
+message '/realm hk add 8088 example.org 80 tcp'
 old=$(button 确认执行)
 message /devices
 click_data "$old"

@@ -2,6 +2,8 @@
 
 [返回首页](../README.md) · [在线安装](../README.md#realm) · [离线安装](#offline) · [Telegram 管理](port-traffic-dog-README.md#realm-control) · [English](README_EN.md)
 
+使用流量狗 1.8 或更新版本时，管理员可以在 Telegram 发送 `/realm install`，或用 `/realm hk install` 在已登记的设备上首次安装 Realm。用 `/version hk` 查看该设备的进度。已有配置或程序时，请通过终端检查和更新。
+
 安装 xwPF 后，在需要转发流量的服务器上运行 `pf`。如果只需要统计流量、管理配额或操作 sing-box 节点，可以直接使用[端口流量狗](port-traffic-dog-README.md)。
 
 ## 添加第一条规则
@@ -12,7 +14,7 @@
 2. 将监听端口设为 `8443`，填写业务服务器的实际地址和目标端口 `443`。选择 **仅 TCP**，使用标准转发。
 3. 保存后，脚本会重新生成配置并重启 Realm。确认防火墙和云安全组允许预期来源访问 `8443`，再从客户端连接中转机验证业务是否正常。
 
-如果已在 Telegram 中接入这台设备，也可以发送 `/realm hk`，选择 **添加中转**，输入 `8443 example.org 443 tcp`。请替换设备名和目标域名，并在确认页核对目标。
+如果已在 Telegram 中接入这台设备，也可以发送 `/realm hk`，选择 **添加中转**，输入 `8443 example.org 443 tcp`。请替换设备名和目标域名，并在确认页核对目标。若服务已停止，发送 `/realm hk start` 并确认。更多示例见[转发命令速查](port-traffic-dog-README.md#realm-control)。
 
 <details>
 <summary>查看 pf 菜单截图</summary>

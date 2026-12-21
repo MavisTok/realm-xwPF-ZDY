@@ -51,6 +51,7 @@ tg_home() {
         [["🔔 通知设置","notify"],["🔃 刷新状态","home"]],
         [["🌐 节点管理","nodes 0"],["➕ 添加节点","nodeadd"]],
         [["🖥 设备管理","fleet list"],["🔀 Realm 管理","fleet realm local"]],
+        [["⬆️ 程序升级","fleet preview local upgrade"],["📦 版本与进度","fleet version local"]],
         [["👥 用户管理","users 0"],["📖 命令帮助","help"]]
     ]'
 }
@@ -190,6 +191,14 @@ tg_device_panel() {
 tg_run_input() {
     local text=$1 cmd target rest reply port
     read -r cmd target rest <<< "$text"
+    # BotFather 的菜单仅发送命令名，参数由原有的输入面板收集。
+    if [[ -z $target ]]; then
+        case $cmd in
+            /add|/port) tg_prompt "${cmd#/}"; return ;;
+            /quota|/rate|/expiry) tg_ports_page list 0 "${cmd#/}"; return ;;
+            /addnode) tg_node_add_prompt; return ;;
+        esac
+    fi
     case $cmd in
         /start|/menu|/cancel) tg_home; return ;;
         /help) tg_panel "$(tg_help)" '[[["🏠 主页","home"]]]'; return ;;
@@ -202,10 +211,20 @@ tg_run_input() {
                 tg_device_panel begin "${fields[@]:1}"
             fi
             return ;;
-        /device|/realm)
-            if [[ -n $rest ]]; then tg_reply '用法：/devices、/device hk、/realm 或 /realm hk'; return; fi
-            if [[ $cmd == /device ]]; then tg_device_panel info "${target:-local}"
-            else tg_device_panel realm "${target:-local}"; fi
+        /realm)
+            local words
+            read -ra words <<< "$text"
+            tg_device_panel realmcmd "${words[@]:1}"
+            return ;;
+        /device|/update|/upgrade|/version)
+            if [[ -n $rest || ( -n $target && ! $target =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,23}$ ) ]]; then
+                tg_reply "用法：$cmd 或 $cmd hk"; return
+            fi
+            case $cmd in
+                /device) tg_device_panel info "${target:-local}" ;;
+                /version) tg_device_panel version "${target:-local}" ;;
+                *) tg_device_panel preview "${target:-local}" upgrade ;;
+            esac
             return ;;
         /users) tg_users_page 0; return ;;
         /grant|/revoke|/grantmove|/revokemove) tg_access_change "${cmd#/}" "$target" "$rest"; return ;;
@@ -324,7 +343,7 @@ tg_dispatch() {
             }
             IFS=$'\t' read -r op target <<< "$op"
             case $op in
-                askrule|asknode|askdevice|receipt) ;;
+                askrule|askedit|asknode|askdevice|receipt) ;;
                 add|port|grant|revoke|grantmove|revokemove) text="/$op $text" ;;
                 quota|rate|expiry|remark|node|addnode) text="/$op $target $text" ;;
                 *) return 0 ;;
@@ -345,6 +364,10 @@ tg_dispatch() {
         tg_device_panel begin "${fields[@]}"
     elif [[ ${op:-} == receipt ]]; then
         tg_device_panel pair "$target" "$text"
+    elif [[ ${op:-} == askedit ]]; then
+        local params
+        read -ra params <<< "$text"
+        tg_device_panel preview "${target%:*}" edit "${target##*:}" "${params[@]}"
     elif [[ ${op:-} == askrule || ${op:-} == asknode ]]; then
         local values operation=create
         [[ $op != asknode ]] || operation=add

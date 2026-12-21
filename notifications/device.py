@@ -16,6 +16,7 @@ import singbox_node as node
 from singbox_node import Refused, require
 import realm_control as realm
 import pairing
+import upgrade
 
 DOG = node.DOG
 NAME = r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,23}'
@@ -58,11 +59,14 @@ def usage(config):
 
 def agent(request, forced_key=None, pending=False):
     action, args, expected, target = request
-    require(isinstance(action, str) and isinstance(args, list) and len(args) <= 4 and
+    require(isinstance(action, str) and isinstance(args, list) and len(args) <= 5 and
             all(isinstance(x, str) and re.fullmatch(r'[A-Za-z0-9.:-]{1,253}', x) for x in args)
             and (expected == 'preview' or re.fullmatch(DIGEST, expected)), '请求格式无效。')
     require(target == machine() or (target == '' and action == 'info'), '设备身份已变化，请重新登记。')
     require(not pending or action in ('info', 'activate'), '临时授权仅用于验证和接入。')
+    if action == 'version' or action in upgrade.TASKS:
+        require(not args, '维护任务不接受额外参数。')
+        return upgrade.handle(action, expected)
     if action in ('activate', 'revoke'):
         require(forced_key and args == [forced_key], '只能修改当前接入密钥的授权。')
         pairing.authorize(action, forced_key)
@@ -121,6 +125,8 @@ def call(device, action, args=None, expected='preview'):
                               timeout=35 if expected != 'preview' else 12, check=True)
         response = json.loads(proc.stdout)
         if 'error' in response:
+            if action in (*upgrade.TASKS, 'version', 'edit') and response['error'] == '未知设备操作。':
+                raise Refused('目标机版本过旧，请先在该机执行 dog update --dog-only。')
             raise Refused(clean(response['error']))
         return response['result']
     except (ValueError, OSError, KeyError, subprocess.SubprocessError) as error:
@@ -263,7 +269,34 @@ def paginate(items, page, route):
     return items[current*6:current*6+6], buttons
 
 
+def realm_command(words):
+    """Chat supplies only a device name, action and values. Commits are panel-only."""
+    operations = {'add': 'create', 'edit': 'edit', 'delete': 'remove', 'pause': 'disable',
+                  'resume': 'enable', 'install': 'install-realm', 'start': 'start',
+                  'stop': 'stop', 'restart': 'restart', 'list': 'realm'}
+    target = 'local'
+    if words and (words[0] not in operations or words[0] in registry()):
+        target, *words = words
+        require(re.fullmatch(NAME, target), '设备名称无效，请使用 /devices。')
+    if not words:
+        return render('realm', target)
+    verb, *args = words
+    action = operations.get(verb)
+    if action == 'realm' and not args:
+        return render('realm', target)
+    if action == 'create' and not args:
+        return render('askrule', target)
+    if action == 'edit' and len(args) == 1:
+        return render('askedit', target, *args)
+    counts = {'create': (3, 4), 'edit': (4, 5), 'remove': (1,), 'enable': (1,), 'disable': (1,)}
+    require(action and action != 'realm' and len(args) in counts.get(action, (0,)),
+            '用法：/realm [设备名] add 8443 example.org 443 tcp，或 /realm [设备名] pause 1。详见 /help。')
+    return render('preview', target, action, *args)
+
+
 def render(command, ref='local', *args):
+    if command == 'realmcmd':
+        return realm_command([ref, *args])
     devices = registry()
     if command == 'list':
         names = ['local'] + sorted(devices)
@@ -310,7 +343,20 @@ def render(command, ref='local', *args):
         return panel(title + clean(info['host']) + f"\n整机本期收发 {float(info['gib']):g} GiB · 监控 {int(info['ports'])} 项"
                      + '\nRealm ' + states.get(info['realm'], '状态未知'),
                      [[['📊 端口流量', route('traffic')], ['🌐 节点管理', route('nodes')]],
-                      [['🔀 Realm 管理', route('realm')], ['🔄 刷新', route('info')]]])
+                      [['🔀 Realm 管理', route('realm')], ['🔄 刷新', route('info')]],
+                      [['⬆️ 程序升级', route('preview', 'upgrade')], ['版本与进度', route('version')]]])
+    if command == 'version':
+        result = call(device, 'version')
+        lines = '\n'.join(clean(s) for s in result['text'].splitlines()[:3])
+        rows = [[['刷新进度', route('version')], ['Realm 管理', route('realm')]]]
+        if not result['running']:
+            rows.append([['⬆️ 程序升级', route('preview', 'upgrade')]])
+        return panel(title + lines, rows + [back])
+    if command == 'askedit':
+        require(len(args) == 1 and re.fullmatch(r'[1-9][0-9]{0,9}', args[0]), '请指定有效的规则编号。')
+        return panel(title + f'编辑 Realm 规则 #{args[0]}\n发送 监听端口 目标地址 目标端口 [协议]\n'
+                     '示例 9443 example.org 443 tcp\n省略协议将保留原值，暂停的规则仍保持暂停。',
+                     [[['取消', route('realm')]]], 'askedit', ref + ':' + args[0])
     if command in ('askrule', 'asknode'):
         rule = command == 'askrule'
         msg = ('添加 Realm 中转\n发送 监听端口 目标地址 目标端口 [tcp/udp/both]\n例如 8443 example.org 443 tcp\n'
@@ -324,8 +370,10 @@ def render(command, ref='local', *args):
             require(re.fullmatch(DIGEST, expected), '确认已失效。')
         action, *values = args
         is_node = action in node.OPERATIONS
-        require(is_node or action in realm.SERVICES or action in realm.RULES, '无效操作。')
+        require(is_node or action in upgrade.TASKS or action in realm.SERVICES or action in realm.RULES, '无效操作。')
         require(all(re.fullmatch(r'[A-Za-z0-9.:-]{1,253}', x) for x in values), '参数包含不支持的字符。')
+        if action == 'edit':
+            require(len(values) in (4, 5), '请输入规则编号、监听端口、目标地址、目标端口和可选协议。')
         if action == 'create':
             require(len(values) in (3, 4), '示例：8443 example.org 443 tcp')
             if len(values) == 3:
@@ -336,6 +384,10 @@ def render(command, ref='local', *args):
                 values.reverse()
         result = call(device, action, values, expected)
         target = route('nodes' if is_node else 'realm')
+        if action in upgrade.TASKS:
+            target = route('realm' if action == 'install-realm' else 'info')
+            if command == 'commit':
+                return panel(title + clean(result['done']), [[['查看进度', route('version')]], back])
         if command == 'commit':
             return panel(title + clean(result['done']), [[['查看结果', target]], back])
         revision = result['revision']
@@ -351,7 +403,8 @@ def render(command, ref='local', *args):
         state = info['state']
         text = title + 'Realm · ' + states.get(state, '状态未知')
         if state == 'missing':
-            return panel(text + '\n请在目标机安装本仓库的 xwPF 并检查 realm.service。', [back])
+            return panel(text + '\n可在全新环境中安装 xwPF 和 Realm。',
+                         [[['安装 Realm', route('preview', 'install-realm')], ['刷新', route('realm')]], back])
         actions = ('restart', 'stop') if state in ('active', 'retrying') else ('start',)
         rows.append([[realm.SERVICES[a] + ' Realm', route('preview', a)] for a in actions])
         text += '\n开机状态 ' + clean(info['boot'])
@@ -367,6 +420,7 @@ def render(command, ref='local', *args):
             if item['editable']:
                 action = 'disable' if item['active'] else 'enable'
                 rows.append([[realm.RULES[action] + ' #' + key, route('preview', action, key)],
+                             ['编辑 #' + key, route('askedit', key)],
                              ['删除 #' + key, route('preview', 'remove', key)]])
     else:
         items, nav = paginate(info['rows'], page, route(command))
