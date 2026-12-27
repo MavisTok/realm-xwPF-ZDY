@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 
-readonly SCRIPT_VERSION="1.9.2"
+readonly SCRIPT_VERSION="1.9.3"
 readonly SCRIPT_NAME="端口流量狗"
 SCRIPT_PATH="$(realpath "$0")"
 readonly SCRIPT_PATH
@@ -3608,8 +3608,18 @@ import_config() {
 }
 
 install_update_script() (
-    local installer="${SCRIPT_PATH%/*}/install.sh"
+    local installer="${SCRIPT_PATH%/*}/install.sh" release tag digest
     [[ -f $installer && ! -L $installer ]] || { echo '缺少本地安装器，请重新安装可信发布包。' >&2; exit 1; }
+    if [[ $# == 0 || ( $# == 1 && $1 == --dog-only ) ]]; then
+        release=$(python3 -I -B "${SCRIPT_PATH%/*}/notifications/upgrade.py" --latest "$SCRIPT_VERSION") || exit 1
+        if [[ -z $release ]]; then
+            if [[ $# == 0 ]]; then bash "${SCRIPT_PATH%/*}/notifications/install-singbox.sh" || exit 2; fi
+            exit 0
+        fi
+        read -r tag digest <<< "$release"
+        echo "流量狗 v$SCRIPT_VERSION → ${tag}，正在下载并校验发布包…"
+        set -- --release "$tag" "$digest" "$@"
+    fi
     bash "$installer" "$@"
 )
 

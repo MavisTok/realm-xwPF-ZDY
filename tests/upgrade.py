@@ -26,10 +26,12 @@ class UpgradeTests(unittest.TestCase):
             source.mkdir()
             (source/'port-traffic-dog.sh').write_text(f'readonly SCRIPT_VERSION="1.{number}.0"')
         (base/'current').symlink_to(base/'1')
-        pin = base/'release.pin'
-        pin.write_text('v1.2.0 ' + 'a'*64)
-        pin.chmod(0o600)
-        patcher = patch.object(u, 'PIN', pin)
+        self.asset = dict(name='port-traffic-dog.tar.gz', state='uploaded', digest='sha256:' + 'a'*64)
+        self.release = dict(draft=False, prerelease=False, tag_name='v1.2.0', assets=[self.asset])
+        patcher = patch.object(u, 'fetch_release', return_value=self.release)
+        self.fetch = patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = patch.object(u, 'PIN', base/'release.pin', create=True)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.state = base/'maintenance.json'
@@ -38,6 +40,7 @@ class UpgradeTests(unittest.TestCase):
         with patch.object(u.subprocess, 'run') as run:
             preview = u.handle('upgrade', 'preview')
             self.assertIn('1.1.0', preview['summary'])
+            self.assertIn('v1.2.0', preview['summary'])
             with self.assertRaises(u.Refused):
                 u.handle('upgrade', 'c'*64)
             run.assert_not_called()
@@ -58,6 +61,8 @@ class UpgradeTests(unittest.TestCase):
                     (u.BASE/'current').symlink_to(u.BASE/'2')
             run.side_effect = switched
             u.worker(token)
+            self.assertEqual(run.call_args_list[-2].args[0], [
+                str(u.BIN/'dog'), 'update', '--release', 'v1.2.0', 'a'*64, '--dog-only'])
             self.assertIn('v1.2.0', u.handle('version', 'preview')['text'])
             self.assertIn('已完成', u.handle('version', 'preview')['text'])
             with self.assertRaises(u.Refused):
@@ -65,29 +70,76 @@ class UpgradeTests(unittest.TestCase):
 
     def test_changed_target_stops_confirmation_and_worker(self):
         first = u.handle('upgrade', 'preview')['revision']
-        u.PIN.write_text('v1.3.0 ' + 'b'*64 + '\n')
         with patch.object(u.subprocess, 'run') as run:
+            self.release['tag_name'] = 'v1.3.0'
+            with self.assertRaises(u.Refused):
+                u.handle('upgrade', first)
+            self.release['tag_name'] = 'v1.2.0'
+            self.asset['digest'] = 'sha256:' + 'b'*64
             with self.assertRaises(u.Refused):
                 u.handle('upgrade', first)
             run.assert_not_called()
             u.handle('upgrade', u.handle('upgrade', 'preview')['revision'])
             token = json.loads(self.state.read_bytes())['id']
             run.reset_mock()
-            u.PIN.write_text('v1.3.0 ' + 'c'*64 + '\n')
+            self.asset['digest'] = 'sha256:' + 'c'*64
             with self.assertRaises(u.Refused):
                 u.worker(token)
             run.assert_not_called()
             self.assertEqual(json.loads(self.state.read_bytes())['state'], 'failed')
 
-    def test_pin_required_and_private(self):
-        for data, mode in [('main ' + 'd'*64, 0o600), ('v1.3.0 ' + 'd'*64, 0o644)]:
-            u.PIN.write_text(data)
-            u.PIN.chmod(mode)
+    def test_latest_ignores_legacy_pin(self):
+        self.release['assets'].insert(0, dict(name='checksums.txt'))
+        self.release['tag_name'] = 'v1.10.0'
+        with patch.object(u, 'version', return_value='1.9.9'):
+            expected = 'v1.10.0 ' + 'a'*64
+            self.assertEqual(u.target(), expected)
+            u.PIN.write_text('v1.3.0 ' + 'd'*64)
+            u.PIN.chmod(0o600)
+            self.assertEqual(u.target(), expected)
+            self.fetch.return_value = {}
             with self.assertRaises(u.Refused):
-                u.handle('upgrade', 'preview')
-        u.PIN.unlink()
-        with self.assertRaises(u.Refused):
-            u.handle('upgrade', 'preview')
+                u.target()
+
+    def test_invalid_release(self):
+        for field in self.release:
+            with self.subTest(missing=field), self.assertRaises(u.Refused):
+                self.fetch.return_value = self.release.copy()
+                del self.fetch.return_value[field]
+                u.target()
+        for field, values in {
+            'draft': [True, None, 0], 'prerelease': [True, None, 0],
+            'tag_name': [None, 'main', '1.2.0', 'v1.2', 'v1.2.0-rc1', 'v1.2.0\n'],
+            'assets': [None, {}, [], [None], [self.asset, self.asset.copy()],
+                       [self.asset, dict(self.asset, state='new')]],
+        }.items():
+            for value in values:
+                with self.subTest(field=field, value=value), self.assertRaises(u.Refused):
+                    self.fetch.return_value = {**self.release, field: value}
+                    u.target()
+
+    def test_invalid_asset(self):
+        for field in self.asset:
+            with self.subTest(missing=field), self.assertRaises(u.Refused):
+                asset = self.asset.copy()
+                del asset[field]
+                self.release['assets'] = [asset]
+                u.target()
+        for field, values in {
+            'name': ['port-traffic-dog.tar.gz.sig'], 'state': ['new'],
+            'digest': [None, 'a'*64, 'sha512:' + 'a'*64, 'sha256:' + 'A'*64,
+                       'sha256:' + 'g'*64, 'sha256:' + 'a'*63, 'sha256:' + 'a'*65],
+        }.items():
+            for value in values:
+                with self.subTest(field=field, value=value), self.assertRaises(u.Refused):
+                    self.release['assets'] = [{**self.asset, field: value}]
+                    u.target()
+
+    def test_same_version_and_downgrade_refused(self):
+        for installed in ('1.2.0', '1.2.1', '1.10.0', '2.0.0'):
+            with self.subTest(installed=installed), patch.object(u, 'version', return_value=installed):
+                with self.assertRaises(u.Refused):
+                    u.target()
 
     def test_failures(self):
         rev = u.handle('upgrade', 'preview')['revision']

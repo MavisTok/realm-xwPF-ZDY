@@ -266,7 +266,7 @@ def enroll(command, values):
             # preformatted block for the longer, verified online installer.
             online = script.startswith("bash ")
             hint = (
-                "复制下方整段命令，在目标机 root 终端执行。将自动下载、校验并安装流量狗，缺少升级目标时自动设置。"
+                "复制下方整段命令，在目标机 root 终端执行。将自动下载、校验并安装流量狗，同步发布记录。"
                 if online
                 else "主控没有可信发布目标。请先在目标机安装流量狗，再复制接入命令到 root 终端执行。"
             )

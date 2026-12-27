@@ -1,10 +1,10 @@
-# 1.9.2 安全安装与迁移
+# 1.9.3 安全安装与迁移
 
 适用于 Debian 11+ 或 Ubuntu 22.04+ 的 systemd 主机，使用 root 终端。流量狗需要 nftables 和 Python 3.9+。升级前请保留独立管理通道，在维护窗口内备份 root 的 crontab、现有服务定义、程序、证书以及 `/etc/port-traffic-dog`、`/etc/realm`、`/etc/sing-box`（含隐藏文件和权限）。备份含明文凭据，请离线加密保管。
 
 ## 先核对来源
 
-只用经审核的代码或 [Releases](https://github.com/MavisTok/realm-xwPF-ZDY/releases) 中已核实的版本。通过可信的独立渠道取得对应文件的 SHA256。随包提供的 `SHA256SUMS` 可用于检查传输，清单尚未签名。同一下载源提供的文件和清单可能一起被替换。不要从分支直接执行脚本，也不要使用旧版内置更新器进行首次迁移。
+只用经审核的代码或 [Releases](https://github.com/MavisTok/realm-xwPF-ZDY/releases) 中已核实的版本。通过可信的独立渠道取得对应文件的 SHA256。随包提供的 `SHA256SUMS` 可用于检查传输，清单尚未签名。同一下载源提供的文件和清单可能一起被替换。不要从分支直接执行脚本，旧版迁移请按下文显式指定已核实的版本和摘要或使用本地安装。
 
 使用 Bash，在只允许 root 写入的目录中准备 `port-traffic-dog.tar.gz`。以下示例将独立核对的 64 位小写十六进制摘要读入 `DOG_SHA256`。校验失败立即停止。
 
@@ -24,53 +24,19 @@ read -r -p '完整包 SHA256 > ' DOG_SHA256
 
 省略 `--dog-only` 可检查并按需补装 233boy 与 sing-box。`--local` 使用解压后的代码，不再校验目录内容。缺少系统依赖、代理程序或 Realm 二进制时仍可能需要联网。仅安装 xwPF 时，按同样流程用独立的摘要核对 `xwPF.tar.gz`，在新的空目录解压，然后执行 `bash ./xwPF.sh install`。完整包也包含此脚本。
 
-## 固定下一次升级目标
+## 默认更新与校验
 
-在线模式需要已发布的目标版本。只使用已单独校验的 `install.sh`，以 `bash ./install.sh --release "$TAG" "$DOG_SHA256" --dog-only` 安装。`TAG` 采用 `v主版本.次版本.修订号` 格式。已迁移的机器可用 `dog update --release "$TAG" "$DOG_SHA256" --dog-only` 执行单次更新。摘要对应完整包。
+从 v1.9.3 起，主菜单 **5**、`dog update`、`dog upgrade` 和 Telegram `/update` 默认通过 [GitHub Releases API](https://api.github.com/repos/MavisTok/realm-xwPF-ZDY/releases/latest) 的 `releases/latest` 查询最新正式版。更新器拒绝自动降级，下载 `port-traffic-dog.tar.gz` 后按该资产的 `digest` 校验 SHA256，校验通过才安装。查询失败、缺少有效摘要或校验失败时停止，不回退到旧的 `release.pin`。Telegram 升级前需管理员确认；目标版本或摘要变化时需重新确认。
 
-在线安装或 Telegram 在线接入时，若目标机尚无 `/etc/port-traffic-dog/release.pin`，会以本次校验通过的版本和摘要初始化（root:root，0600），不覆盖已有目标。`dog upgrade`、菜单更新和 Telegram 的 `/update` 使用此固定目标，不会自动追踪最新版。要切换版本或为纯本地安装指定目标，先核对新版本摘要。下面命令假定已设置 `TAG` 和 `DOG_SHA256`，且配置目录由 root 独占。
-
-```bash
-(
-    set -eu
-    umask 077
-    [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $DOG_SHA256 =~ ^[a-f0-9]{64}$ ]]
-    cd /etc/port-traffic-dog
-    tmp=$(mktemp .pin.XXXXXXXX)
-    printf '%s %s\n' "$TAG" "$DOG_SHA256" > "$tmp"
-    chown root:root "$tmp"
-    chmod 600 "$tmp"
-    mv -Tf "$tmp" release.pin
-)
-```
-
-缺少目标或校验失败时更新中止。Telegram 预览和执行会再次比对目标。在线接入命令自动下载并校验完整包，不执行未验证的远程脚本。主控无安装包发布信息且未配置本机发布目标时，只生成适用于已装新版流量狗的配对命令。优先用 `DOG1.` 配对。已有 SSH 授权可能提供完整 root 权限，连接会忽略 SSH 配置文件和别名。
+在线安装成功后，`/etc/port-traffic-dog/release.pin`（root:root，0600）同步记录本次校验通过的版本和摘要，不再固定下一次默认更新的目标。API 摘要和包都来自 GitHub，不能替代独立签名验证。需要独立核实来源时，请使用显式更新。
 
 <a id="repair-pin"></a>
 
-## 旧设备补齐升级配置
+## 旧版迁移与显式更新
 
-在线安装的 1.9.1 如仅缺少升级配置，在目标机 root 终端执行以下命令。它只恢复当前版本的目标，不重装、不覆盖、不自动升级。没有可信安装记录时请改用上面的手动固定方式。
+旧版不会自动获得新查询逻辑。主控和每台被管机都需显式升级一次，仅补齐旧 pin 不够。旧版若支持 `--release`，请在目标机 root 终端执行 `dog update --release vX.Y.Z SHA256 --dog-only`，将 `vX.Y.Z` 替换为已发布的 v1.9.3 或更高正式版标签，`SHA256` 替换为独立核实的完整包摘要（64 位小写十六进制，不含 `sha256:` 前缀）。不支持该参数时，按本文开头的本地安装步骤迁移。
 
-```bash
-bash -eu -c '
-    src=/opt/port-traffic-dog/current/release.pin
-    dst=/etc/port-traffic-dog
-    [[ $EUID == 0 && -d $dst && ! -L $dst && $(stat -c %u:%g:%a "$dst") == 0:0:700 ]] || { echo "请检查 root 权限和配置目录" >&2; exit 1; }
-    cd "$dst"
-    if [[ -e release.pin || -L release.pin ]]; then echo "升级配置已存在，未覆盖"; exit 0; fi
-    [[ -f $src && ! -L $src && $(stat -c %u:%g:%a "$src") == 0:0:600 ]] || { echo "缺少可信安装记录" >&2; exit 1; }
-    tmp=$(mktemp .pin.XXXXXXXX)
-    trap "rm -f -- $tmp" EXIT
-    install -o root -g root -m 600 "$src" "$tmp"
-    read -r tag sha < "$tmp"
-    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $sha =~ ^[0-9a-f]{64}$ ]]
-    printf "%s %s\n" "$tag" "$sha" | cmp -s - "$tmp"
-    grep -Fxq "readonly SCRIPT_VERSION=\"${tag#v}\"" /opt/port-traffic-dog/current/port-traffic-dog.sh
-    ln -T "$tmp" release.pin
-    echo "已恢复 $tag 升级配置"
-'
-```
+升级后用 `dog --version` 核对版本。以后仍可用同一命令指定单次更新目标，无需手改 pin。使用已独立校验的安装器时，也可执行 `bash ./install.sh --release "$TAG" "$DOG_SHA256" --dog-only`，其中 `TAG` 和 `DOG_SHA256` 须预先设为上述标签和摘要。
 
 ## 服务迁移与验证
 
@@ -88,4 +54,4 @@ bash -eu -c '
 
 ## 维护者验证
 
-运行 `bash tests/check.sh` 做本地回归，使用 `python3 -I tools/package.py v1.9.2` 构建两个程序包、安装器和 `SHA256SUMS`。推送与程序版本一致的版本标签会触发发布工作流。发布前应另在隔离 Linux 测试机验证转发、权限、定时任务、升级和回退。
+运行 `bash tests/check.sh` 做本地回归，使用 `python3 -I tools/package.py v1.9.3` 构建两个程序包、安装器和 `SHA256SUMS`。推送与程序版本一致的版本标签会触发发布工作流。发布前应另在隔离 Linux 测试机验证转发、权限、定时任务、升级和回退。

@@ -60,17 +60,6 @@ download() {
     bash "$work/install.sh" --local "$@"
 }
 
-# Seed upgrades from a verified install, never replace an administrator's pin.
-seed_release_pin() {
-    local source=$1 tmp
-    [[ -f $source && ! -L $source ]] || return 0
-    [[ ! -e $config/release.pin && ! -L $config/release.pin ]] || return 0
-    tmp=$(mktemp "$config/.pin.XXXXXXXX")
-    install -m 600 -o root -g root "$source" "$tmp"
-    mv -nT "$tmp" "$config/release.pin"
-    rm -f -- "$tmp"
-}
-
 deploy() {
     local src file backup old='' command_path
     src=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
@@ -99,6 +88,8 @@ deploy() {
         read -r release_tag release_digest <"$src/release.pin" || die '无法读取安装包发布目标'
         [[ $release_tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $release_digest =~ ^[0-9a-f]{64}$ ]] &&
             printf '%s %s\n' "$release_tag" "$release_digest" | cmp -s - "$src/release.pin" || die '安装包发布目标无效'
+        grep -Fxq "readonly SCRIPT_VERSION=\"${release_tag#v}\"" "$src/port-traffic-dog.sh" || die '安装包版本与发布目标不一致'
+        [[ ! -L $config/release.pin && ( ! -e $config/release.pin || -f $config/release.pin ) ]] || die '发布记录路径异常'
         install -m 600 -o root -g root "$src/release.pin" "$stage/release.pin"
     fi
     for file in install.sh port-traffic-dog.sh xwPF.sh xwFailover.sh xw_realm_OCR.sh speedtest.sh lib/{core,realm,rules,server,ui}.sh lib/safe_config.py notifications/{install-singbox,telegram,telegram-http,telegram-control,telegram-menu,telegram-node,telegram-users,webhook}.sh notifications/{outbound,maintenance,singbox_node,device,realm_control,pairing,upgrade,telegram_guard}.py; do
@@ -114,6 +105,7 @@ deploy() {
     backup=$(mktemp -d "$base/backups/$(date +%Y%m%d-%H%M%S).XXXXXX")
     if [[ -f $config/config.json ]]; then cp -p "$config/config.json" "$backup/"; fi
     if [[ -f $config/devices.json ]]; then cp -p "$config/devices.json" "$backup/"; fi
+    if [[ -f $config/release.pin && ! -L $config/release.pin ]]; then cp -p "$config/release.pin" "$backup/"; fi
     if [[ -e $entry || -L $entry ]]; then cp -a "$entry" "$backup/dog"; fi
     if ! LC_ALL=C crontab -l > "$backup/crontab" 2>"$backup/cron.err"; then
         grep -q '^no crontab for ' "$backup/cron.err" || die '读取 root crontab 失败'
@@ -129,7 +121,14 @@ deploy() {
     ln -s "$base/current/port-traffic-dog.sh" "$command_path/dog"
     mv -Tf "$command_path/dog" "$entry"
     rmdir "$command_path"
-    seed_release_pin "$base/current/release.pin"
+    if [[ -f $base/current/release.pin ]]; then
+        local record
+        record=$(mktemp "$config/.pin.XXXXXXXX")
+        if ! install -m 600 -o root -g root "$base/current/release.pin" "$record" || ! mv -Tf "$record" "$config/release.pin"; then
+            rm -f -- "$record"
+            die '程序已切换，但发布记录同步失败'
+        fi
+    fi
     echo "端口流量狗已就绪。运行 dog 打开菜单，运行 dog update 更新。备份位于 $backup"
     if [[ ${1:-} != --dog-only ]]; then
         bash "$base/current/notifications/install-singbox.sh" || {

@@ -10,7 +10,9 @@
 
 On a Debian 11+ or Ubuntu 22.04+ systemd host, verify the SHA256 of `port-traffic-dog.tar.gz` against a trusted independent source before unpacking it in a fresh root-owned directory. As root, run `bash ./install.sh --local --dog-only` there. Omit `--dog-only` to include 233boy and sing-box if missing.
 
-Use `dog update --release "$TAG" "$DOG_SHA256" --dog-only` to select a published version and a trusted archive digest. Menu and Telegram upgrades require a local root-owned `0600` file at `/etc/port-traffic-dog/release.pin` containing the release tag, a space, the lowercase SHA256 digest and a newline. See the [migration guide](security.md).
+Starting with v1.9.3, menu option **5**, `dog update`, `dog upgrade` and Telegram `/update` default to the latest stable release from GitHub’s `releases/latest` API. They verify `port-traffic-dog.tar.gz` against the asset’s SHA256 `digest` before installation. Automatic updates refuse downgrades and stop on lookup failure rather than using an old pin. Telegram requires confirmation and asks again if the version or digest changes. A successful online install records the verified tag and digest in `/etc/port-traffic-dog/release.pin`.
+
+Older installations need one explicit upgrade on each host. If supported, run `dog update --release vX.Y.Z SHA256 --dog-only` with a published tag for v1.9.3 or later and an independently verified archive digest. Otherwise use the verified local installation procedure. The explicit command remains available for individual upgrades. See the [migration guide](security.md#repair-pin).
 
 ## Script Interface Preview
 

@@ -20,7 +20,9 @@
 
 在 Debian 11+ 或 Ubuntu 22.04+ 的 systemd 主机上使用 root 终端。首次安装或从旧版迁移前，请按[安全安装与迁移](docs/security.md)核实完整包的 SHA256，在新目录解压，再执行 `bash ./install.sh --local --dog-only`。省略 `--dog-only` 可按需补装 233boy 和 sing-box。
 
-安装后运行 `dog` 打开菜单。常规更新前先在目标机指定可信版本和摘要。[更新说明](docs/port-traffic-dog-README.md#upgrade)
+从 v1.9.3 起，`dog` 主菜单 **5**、`dog update`、`dog upgrade` 和 Telegram `/update` 默认通过 GitHub `releases/latest` 查询最新正式版，使用 API 返回的完整包资产 `digest` 校验 SHA256。默认更新拒绝降级，查询失败不回退到旧 `release.pin`。在线安装成功后同步该文件。
+
+旧版需先在每台机器上显式升级一次。支持指定版本的安装可用 `dog update --release vX.Y.Z SHA256 --dog-only`，将版本和摘要替换为已核实的值。[迁移步骤](docs/security.md#repair-pin) · [更新方式对比](docs/port-traffic-dog-README.md#upgrade)
 
 ## Telegram 多设备管理
 
@@ -65,7 +67,7 @@ cancel - 取消当前输入
 ### 接入远程设备
 
 1. 私聊机器人，打开 `/devices` → **添加设备**，或发送 `/adddevice hk 192.0.2.10 22`。将示例中的设备名、地址和 SSH 端口换成自己的。
-2. 复制机器人发来的整段命令，在目标机 root 终端执行。在线接入会自动下载并校验完整发布包、安装并初始化缺失的 `release.pin`，无需预先下载 `install.sh`。主控无可信发布目标时，仅提供已装流量狗的接入命令。目标机需允许 root 通过 SSH 公钥登录。
+2. 复制机器人发来的整段命令，在目标机 root 终端执行。在线接入会自动下载并校验完整发布包，安装成功后同步 `release.pin`，无需预先下载 `install.sh`。主控无可信发布目标时，仅提供已装流量狗的接入命令。目标机需允许 root 通过 SSH 公钥登录。
 3. 在 **5 分钟内**把目标机输出的 `DOG1.` 开头的整行配对码发回私聊，点 **打开设备**。
 
 目标机已安装流量狗，且主控已配置 SSH 密钥并核验过主机身份时，第 1 步后可点 **已有 SSH 授权，直接添加**。已有授权可能授予完整 root 权限，优先使用专用密钥配对。请勿在聊天中发送密码、私钥或 Bot Token。[接入条件与排障](docs/port-traffic-dog-README.md#devices)
@@ -79,7 +81,7 @@ cancel - 取消当前输入
 | 查看版本与进度 | `/version` | `/version hk` |
 | 管理转发 | `/realm` | `/realm hk` |
 
-升级前请核对设备名并点击确认。TG 升级只更新流量狗，保留配置和节点。
+升级前请核对设备名和目标版本并点击确认。版本或摘要变化时需重新确认。TG 升级只更新流量狗，保留配置和节点。
 
 [节点增删与暂停](docs/port-traffic-dog-README.md#nodes) · [用户授权](docs/port-traffic-dog-README.md#access) · [全部命令](docs/port-traffic-dog-README.md#commands)
 

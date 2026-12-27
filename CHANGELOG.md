@@ -1,10 +1,16 @@
 # 端口流量狗更新日志
 
+## 1.9.3
+
+- 主菜单 **5**、`dog update`、`dog upgrade` 和 Telegram `/update` 默认通过 GitHub `releases/latest` 查询最新正式版，按 API 返回的资产 `digest` 校验完整包 SHA256。拒绝自动降级，查询失败不回退旧 pin。
+- Telegram 升级需确认，版本或摘要变化时需重新确认。在线安装成功后同步 `/etc/port-traffic-dog/release.pin`。
+- 保留 `dog update --release vX.Y.Z SHA256 --dog-only`。旧版主控和被管机需分别[显式升级一次](docs/security.md#repair-pin)。
+
 ## 1.9.2
 
 - Telegram 在线添加设备时，复制整段命令即可下载并校验完整发布包、安装流量狗并生成配对码，无需预先准备 `install.sh`。仅在线接入面板允许复制代码块，请勿转发。
 - 在线安装使用已校验的版本和 SHA256 初始化缺失的 `/etc/port-traffic-dog/release.pin`，保留已有升级目标。主控无已安装版本记录时也可使用本机配置的可信目标生成接入命令。
-- 已安装 1.9.1 的设备可[补齐缺失的升级配置](docs/security.md#repair-pin)，无需重新配对。
+- 已安装 1.9.1 的设备可补齐缺失的升级配置，无需重新配对。迁移到 1.9.3 时请按[旧版迁移步骤](docs/security.md#repair-pin)操作。
 
 ## 1.9.1
 

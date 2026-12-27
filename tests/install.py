@@ -14,6 +14,34 @@ spec.loader.exec_module(m)
 
 
 class InstallTests(unittest.TestCase):
+    def test_update_routes(self):
+        script = (root/'port-traffic-dog.sh').read_text().split('install_update_script() (', 1)[1].split('\n)', 1)[0]
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder)/'install.sh').touch()
+            shell = '''set -eu
+SCRIPT_PATH="$PWD/dog"
+SCRIPT_VERSION=1.9.1
+python3() {
+    [[ $4 == --latest && $5 == 1.9.1 ]] || return 2
+    case $result in
+        newer) printf 'v1.9.2 %064d\\n' 0 ;;
+        same) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+bash() { shift; echo "install:$*"; }
+install_update_script() (''' + script + '''
+)
+result=$1; shift; install_update_script "$@"
+'''
+            explicit = ['--release', 'v1.9.2', '0'*64]
+            for result, args, expected in [('newer', [], explicit), ('newer', ['--dog-only'], explicit + ['--dog-only']),
+                                           ('failed', explicit, explicit), ('same', ['--dog-only'], None), ('failed', [], None)]:
+                run = subprocess.run(['bash', '-c', shell, 'test', result, *args], cwd=folder, text=True, capture_output=True)
+                self.assertEqual(run.returncode, int(result == 'failed' and not args), run.stderr)
+                calls = [line for line in run.stdout.splitlines() if line.startswith('install:')]
+                self.assertEqual(calls, ['install:' + ' '.join(expected)] if expected else [])
+
     def setUp(self):
         self.cfg = {'ports': {'00': {}}, 'nftables': {'table_name': m.T, 'family': 'inet'}}
         self.cron = b''

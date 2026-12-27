@@ -79,7 +79,12 @@
 
 ### 日常更新
 
-在线安装会在缺少 `/etc/port-traffic-dog/release.pin` 时用本次安装的版本和 SHA256 初始化，不覆盖已有目标。升级到其他版本前，按[安全安装与迁移](security.md)在目标机更新该文件。终端执行 `dog upgrade` 仅更新流量狗，`dog update` 会同时检查 233boy 和 sing-box。管理员私聊 `/update` 或 `/update hk` 可仅更新指定设备的流量狗，用 `/version` 或 `/version hk` 查询结果。目标或摘要发生变化时需要重新确认。
+**旧版先显式升级一次**：主控和每台被管机分别按[迁移步骤](security.md#repair-pin)操作。支持指定版本时可用 `dog update --release vX.Y.Z SHA256 --dog-only`，替换为已核实的版本和完整包摘要。该命令只为本次更新指定版本。
+
+从 v1.9.3 起，主菜单 **5**、`dog update`、`dog upgrade` 和 Telegram `/update` 默认查询 GitHub `releases/latest` 的最新正式版，按 API 返回的 `port-traffic-dog.tar.gz` 资产 `digest` 校验 SHA256。默认更新拒绝降级；查询失败、摘要缺失或校验不通过时停止，不用旧 pin 兜底。在线安装成功后，`/etc/port-traffic-dog/release.pin` 同步为本次安装的版本和摘要。
+
+- 终端：`dog upgrade` 仅更新流量狗；`dog update` 还会检查 233boy 和 sing-box。
+- Telegram：管理员私聊 `/update` 更新主控，或用 `/update hk` 更新指定设备，仅更新流量狗。核对设备和版本后点击确认；若版本或摘要变化，需重新确认。用 `/version` 或 `/version hk` 查询结果。
 
 同一台机器一次只能执行一个 TG 安装或升级任务。任务失败或中断时请在目标机运行 `journalctl -u port-traffic-dog-maintenance.service -n 80` 检查日志，再用 `dog --version` 和 `dog --check-deps` 确认实际状态。
 
@@ -194,7 +199,7 @@
 
 **新服务器或尚未配置 SSH 密钥**
 
-1. 复制自己刚生成的完整代码块。命令从 GitHub Releases 下载完整包，校验 SHA256 后执行包内安装器，并自动补齐缺失的升级目标。主控优先使用当前安装包的发布信息，其次使用本机配置的 `release.pin`。两者都没有时显示 **复制接入命令** 按钮，只适用于已安装新版流量狗的目标机。
+1. 复制自己刚生成的完整代码块。命令从 GitHub Releases 下载完整包，校验 SHA256 后执行包内安装器，安装成功后同步目标机的 `release.pin`。生成接入命令时，主控优先使用当前安装包的发布信息，其次使用本机配置的 `release.pin`。两者都没有时显示 **复制接入命令** 按钮，只适用于已安装新版流量狗的目标机。
 2. 在目标机以 root 执行。接入操作向 `/root/.ssh/authorized_keys` 添加临时受限公钥，保留现有授权。
 3. 将目标机输出的 `DOG1.` 开头的完整一行复制到当前管理员私聊。该码包含本次接入编号和目标机的 Ed25519 主机公钥。只使用来自目标机可信终端的输出。主控固定该公钥，通过 SSH 验证设备，激活专用授权后保存登记。成功后点 **打开设备**，也可以发送 `/device hk`。
 4. 命令和配对窗口有效期为 5 分钟，请保持两端时间准确。等待配对时不要切换面板。点 **取消接入** 可删除待配对私钥。未激活的临时公钥到期后失效，主控轮询时清理过期待配对密钥。超时后重新发送 `/adddevice` 即可。
