@@ -12,13 +12,88 @@
   <a href="docs/port-traffic-dog-README.md">流量狗手册</a> ·
   <a href="docs/realm.md">Realm 指南</a> ·
   <a href="CHANGELOG.md">更新日志</a> ·
-  <a href="https://github.com/MavisTok/realm-xwPF-ZDY/releases">下载流量狗</a> ·
+  <a href="https://github.com/MavisTok/realm-xwPF-ZDY/releases">下载发布包</a> ·
   <a href="docs/README_EN.md">English</a>
 </p>
 
-## 安装与更新
+## 快速安装
 
-在 Debian 11+ 或 Ubuntu 22.04+ 的 systemd 主机上使用 root 终端。首次安装或从旧版迁移前，请按[安全安装与迁移](docs/security.md)核实完整包的 SHA256，在新目录解压，再执行 `bash ./install.sh --local --dog-only`。省略 `--dog-only` 可按需补装 233boy 和 sing-box。
+**[只装 Realm 转发](#realm) · [安装流量狗](#dog) · [国内服务器无法访问 GitHub](#offline) · [旧版升级](#upgrade)**
+
+以下命令适用于 Debian 11+ / Ubuntu 22.04+（systemd），在服务器的 **root Bash 终端**执行。任选一段完整复制。命令优先读取 `/root` 下同名压缩包，否则从 GitHub 下载 [v1.9.3](https://github.com/MavisTok/realm-xwPF-ZDY/releases/tag/v1.9.3)，SHA256 不匹配就停止。在线下载需 `curl` 和 CA 证书。
+
+<a id="realm"></a>
+
+### 只装 Realm 转发（`pf`）
+
+不安装流量狗、Telegram 机器人或 sing-box。已有 `/usr/local/bin/pf` 时，先确认它不是其他程序。
+
+```bash
+(
+  set -eu
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  cd "$work"
+  if [ -f /root/xwPF.tar.gz ]; then
+    cp /root/xwPF.tar.gz .
+  else
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 2 -o xwPF.tar.gz https://github.com/MavisTok/realm-xwPF-ZDY/releases/download/v1.9.3/xwPF.tar.gz
+  fi
+  echo 'b91ee3cb8e52e185773ebff0547e0ce06481f5c0d58f17706076df9bc9bdea0d  xwPF.tar.gz' | sha256sum -c -
+  tar -xzf xwPF.tar.gz --no-same-owner --no-same-permissions
+  bash ./xwPF.sh install
+)
+```
+
+看到「离线安装请输入对应版本的官方压缩包路径」时，**在线安装直接回车**，离线安装输入下方的 Realm 包路径。装好后运行 `pf`，选择 **2 → 2** 添加转发规则。[Realm 指南](docs/realm.md)
+
+<a id="dog"></a>
+
+### 安装端口流量狗（`dog`）
+
+默认只装流量狗，不启动 Realm 转发。需要同时检查并补装 233boy 和 sing-box 时，删除最后一条命令的 `--dog-only`。装好后运行 `dog`。
+
+```bash
+(
+  set -eu
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  cd "$work"
+  pkg=port-traffic-dog.tar.gz
+  sha=c8d44606bf723e62c81f27c15fd3a22047b5f34039e62f7fee2fd752048f31c1
+  if [ -f "/root/$pkg" ]; then
+    cp "/root/$pkg" .
+  else
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 2 -o "$pkg" "https://github.com/MavisTok/realm-xwPF-ZDY/releases/download/v1.9.3/$pkg"
+  fi
+  echo "$sha  $pkg" | sha256sum -c -
+  tar -xzf "$pkg" --no-same-owner --no-same-permissions
+  printf 'v1.9.3 %s\n' "$sha" > release.pin
+  bash ./install.sh --local --dog-only
+)
+```
+
+<a id="offline"></a>
+
+### 国内服务器无法访问 GitHub
+
+在能访问 GitHub 的电脑上下载下列文件，用 SFTP 上传到服务器 `/root/`，**保留原文件名，不要解压**。然后在服务器执行上面对应的命令，不需要第三方镜像。
+
+- **只装流量狗**：上传 [port-traffic-dog.tar.gz](https://github.com/MavisTok/realm-xwPF-ZDY/releases/download/v1.9.3/port-traffic-dog.tar.gz)，执行 [流量狗命令](#dog)，保留 `--dog-only`。
+- **只装转发**：上传 [xwPF.tar.gz](https://github.com/MavisTok/realm-xwPF-ZDY/releases/download/v1.9.3/xwPF.tar.gz) **和** 下表中对应的 Realm v2.9.6 压缩包。执行 [转发命令](#realm)，提示离线路径时粘贴最后一列，**不要直接回车**。安装器会校验 Realm 包。
+
+| 服务器执行 `uname -m` | 下载一个 Realm 包 | 离线安装时输入 |
+| --- | --- | --- |
+| `x86_64` | [Intel / AMD 64 位](https://github.com/zhboner/realm/releases/download/v2.9.6/realm-x86_64-unknown-linux-musl.tar.gz) | `/root/realm-x86_64-unknown-linux-musl.tar.gz` |
+| `aarch64` | [ARM 64 位](https://github.com/zhboner/realm/releases/download/v2.9.6/realm-aarch64-unknown-linux-musl.tar.gz) | `/root/realm-aarch64-unknown-linux-musl.tar.gz` |
+| `armv7l` 或 `arm` | [ARMv7](https://github.com/zhboner/realm/releases/download/v2.9.6/realm-armv7-unknown-linux-musleabihf.tar.gz) | `/root/realm-armv7-unknown-linux-musleabihf.tar.gz` |
+| `armv6l` | [ARMv6](https://github.com/zhboner/realm/releases/download/v2.9.6/realm-arm-unknown-linux-musleabihf.tar.gz) | `/root/realm-arm-unknown-linux-musleabihf.tar.gz` |
+
+本地上传只解决 GitHub 下载问题。缺少系统依赖时仍需可用的 APT 源；完全断网请提前装好依赖。Telegram 控制和在线更新仍需分别访问 Telegram 和 GitHub。升级或迁移前请先[备份并核实来源](docs/security.md)。
+
+<a id="upgrade"></a>
+
+## 更新流量狗
 
 从 v1.9.3 起，`dog` 主菜单 **5**、`dog update`、`dog upgrade` 和 Telegram `/update` 默认通过 GitHub `releases/latest` 查询最新正式版，使用 API 返回的完整包资产 `digest` 校验 SHA256。默认更新拒绝降级，查询失败不回退到旧 `release.pin`。在线安装成功后同步该文件。
 
@@ -85,9 +160,7 @@ cancel - 取消当前输入
 
 [节点增删与暂停](docs/port-traffic-dog-README.md#nodes) · [用户授权](docs/port-traffic-dog-README.md#access) · [全部命令](docs/port-traffic-dog-README.md#commands)
 
-<a id="realm"></a>
-
-## Realm 转发（可选）
+## 用 Telegram 管理 Realm 转发（可选）
 
 在 Telegram 发送 `/realm` 或 `/realm hk`。新服务器可直接点 **安装 Realm**，已有服务可在面板里增删、编辑、暂停或启用普通中转规则。
 
